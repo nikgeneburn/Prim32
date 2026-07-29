@@ -11,6 +11,7 @@
 
 #include <prim32/prim32.h>
 #include "prim32_internal.h"
+#include "prim32_state.h"
 #include <stdio.h>
 #include <stdarg.h>
 #include <stdlib.h>
@@ -22,6 +23,48 @@ namespace prim32 {
 static Context* g = nullptr;
 Context* GetContext()            { return g; }
 void     SetContext(Context* c)  { g = c; }
+
+// Persistent UI state (scroll positions, etc.) shared across frames.
+static Prim32StateStore s_uiState;
+static bool             s_uiStateReady = false;
+
+// Child region stack (nested BeginChild/EndChild).
+struct ChildFrame {
+    uint32_t id;
+    uint32_t flags;
+    float    vx, vy, vw, vh;
+    float    originX, originY;
+    float    scrollX, scrollY;
+    Prim32StateEntry* entry;
+    Vec2     parentCursor;
+    Vec2     parentContentMax;
+    Vec2     parentLineStart;
+    float    parentLineH, parentPrevLineH;
+    bool     hovered;
+};
+static ChildFrame s_childStack[16];
+static int        s_childTop = -1;
+
+static void EnsureUiState() {
+    if (s_uiStateReady) return;
+    Prim32StateStoreInit(&s_uiState, 64);
+    s_uiStateReady = true;
+}
+
+IO PollWin32Input(void* hwnd, Vec2 displaySize, float deltaTime) {
+    IO io = {};
+    io.displaySize = displaySize;
+    io.deltaTime = deltaTime > 0 ? deltaTime : 0;
+    POINT pt;
+    if (GetCursorPos(&pt)) {
+        if (hwnd) ScreenToClient((HWND)hwnd, &pt);
+        io.mousePos = { (float)pt.x, (float)pt.y };
+    }
+    io.mouseDown[0] = (GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0;
+    io.mouseDown[1] = (GetAsyncKeyState(VK_RBUTTON) & 0x8000) != 0;
+    io.mouseDown[2] = (GetAsyncKeyState(VK_MBUTTON) & 0x8000) != 0;
+    return io;
+}
 
 // ------------------------------------------------------------------- hashing
 static inline uint32_t Hash(const char* s, const char* end, uint32_t seed) {
@@ -67,11 +110,45 @@ void Style::Dark() {
 }
 
 // ===== PRIM32_PURE_TEXT_BEGIN (no OS deps; extracted by the native tests) =====
+// Round to the pixel grid without calling floorf (this runs per glyph, and the
+// glyph-storm path emits ~1M of them per frame). Handles negatives correctly,
+// which a plain (int) truncation does not.
+static inline float RoundPx(float v) {
+    float t = v + 0.5f;
+    float f = (float)(int)t;               // truncates toward zero
+    return f > t ? f - 1.0f : f;
+}
+
+// Kerning, in whole pixels. Printable ASCII (effectively all UI text) hits a
+// dense table: one indexed byte load instead of ~11 dependent loads through a
+// binary search, on every character pair, in both measure and draw.
 static inline float Kern(const FontAtlas* fa, uint32_t a, uint32_t b) {
     if (!fa->kernCount) return 0.0f;
+    if (a - 32u < 95u && b - 32u < 95u)
+        return fa->kernAscii ? (float)fa->kernAscii[(a - 32u) * 95u + (b - 32u)] : 0.0f;
     uint32_t key = (a << 16) | b, lo = 0, hi = fa->kernCount;
     while (lo < hi) { uint32_t mid = (lo + hi) >> 1; if (fa->kernKeys[mid] < key) lo = mid + 1; else hi = mid; }
     return (lo < fa->kernCount && fa->kernKeys[lo] == key) ? fa->kernVals[lo] : 0.0f;
+}
+
+void Prim32BuildAsciiKern(FontAtlas* fa) {
+    free(fa->kernAscii);
+    fa->kernAscii = nullptr;
+    if (!fa->kernCount || !fa->kernKeys || !fa->kernVals) return;
+    int8_t* t = (int8_t*)calloc(95 * 95, 1);
+    if (!t) return;                                    // ASCII kerning silently off
+    bool any = false;
+    for (uint32_t i = 0; i < fa->kernCount; i++) {
+        uint32_t a = fa->kernKeys[i] >> 16, b = fa->kernKeys[i] & 0xFFFFu;
+        if (a - 32u >= 95u || b - 32u >= 95u) continue;
+        float v = fa->kernVals[i];
+        int k = (int)(v < 0 ? v - 0.5f : v + 0.5f);    // pen stays on the grid
+        if (k < -128) k = -128; else if (k > 127) k = 127;
+        if (!k) continue;
+        t[(a - 32u) * 95u + (b - 32u)] = (int8_t)k;
+        any = true;
+    }
+    if (any) fa->kernAscii = t; else free(t);
 }
 
 // UTF-8 decode, one codepoint. Advances *s. Malformed bytes -> U+FFFD.
@@ -163,7 +240,7 @@ float Prim32LineWidth(FontAtlas* fa, const char* s, const char* end) {
         (void)at;
         if (cp == (uint32_t)'\n') break;
         if (cp < 32) continue;
-        Glyph* gl = Prim32GetGlyph(fa, cp);
+        Glyph* gl = Prim32GlyphFast(fa, cp);
         if (prev) w += Kern(fa, prev, cp);
         w += gl->advance;
         prev = cp < 0x10000 ? cp : 0;
@@ -183,7 +260,7 @@ const char* Prim32WrapBreak(FontAtlas* fa, const char* s, const char* end, float
         uint32_t cp = Prim32Utf8Next(&p, end);
         if (cp == (uint32_t)'\n') { p = at; break; }
         if (cp < 32) continue;
-        Glyph* gl = Prim32GetGlyph(fa, cp);
+        Glyph* gl = Prim32GlyphFast(fa, cp);
         float adv = (prev ? Kern(fa, prev, cp) : 0.0f) + gl->advance;
         if (wrapW > 0 && CjkBreakable(cp) && at > s) { lastBreak = at; wAtBreak = w; }
         if (wrapW > 0 && w + adv > wrapW && at > s) {
@@ -222,21 +299,34 @@ Vec2 Prim32MeasureAtlas(FontAtlas* fa, const char* text, const char* end, float 
 // Unseen glyphs rasterize once inside Prim32GetGlyph (any script, any plane).
 static void DrawTextAtlas(Context* c, FontAtlas* fa, float x, float y, Col col,
                           const char* text, const char* end) {
-    float penX = x, baseline = y + fa->ascent;
+    // Glyph bitmaps are stored in the atlas 1:1 with screen pixels, so a quad
+    // has to land on whole pixels for the (linear) sampler to return the texel
+    // it was given. Half a pixel of offset blends two texel columns into every
+    // output pixel. That is the muddy, smeared look. Callers routinely hand us
+    // fractional origins (centering is (bh - ts.y) * 0.5f), so snap here; the
+    // rasterizers keep bearings, advances and kerning integral from there on.
+    const float originX = RoundPx(x);
+    float penX = originX;
+    float baseline = RoundPx(y + fa->ascent);
+    const float lineH = RoundPx(fa->lineHeight);
     const uint32_t clip = c->curClip;
     uint32_t prev = 0;
     if (!end) end = text + strlen(text);
     const char* s = text;
     while (s < end && *s) {
         uint32_t cp = Prim32Utf8Next(&s, end);
-        if (cp == (uint32_t)'\n') { penX = x; baseline += fa->lineHeight; prev = 0; continue; }
+        if (cp == (uint32_t)'\n') { penX = originX; baseline += lineH; prev = 0; continue; }
         if (cp < 32) continue;
-        Glyph* gl = Prim32GetGlyph(fa, cp);
+        Glyph* gl = Prim32GlyphFast(fa, cp);
         if (prev) penX += Kern(fa, prev, cp);
         if (gl->x1 > gl->x0) {
             Prim* p = AddPrims(c, 1); if (!p) return;
-            p->x0 = penX + gl->x0; p->y0 = baseline + gl->y0;
-            p->x1 = penX + gl->x1; p->y1 = baseline + gl->y1;
+            // Snap the origin but keep the exact glyph extent, so the quad stays
+            // the bitmap's size in pixels even if a rasterizer hands back a
+            // fractional advance.
+            const float gx = RoundPx(penX + gl->x0), gy = RoundPx(baseline + gl->y0);
+            p->x0 = gx;                       p->y0 = gy;
+            p->x1 = gx + (gl->x1 - gl->x0);   p->y1 = gy + (gl->y1 - gl->y0);
             p->uv0 = gl->uv0; p->uv1 = gl->uv1;
             p->color = col;
             p->meta = PackMeta(PRIM_GLYPH, clip, gl->texSlot);
@@ -345,6 +435,7 @@ Context* CreateContext(const FontDesc* fd) {
     c->defaultFont = InvalidFontHandle;   // resolves to the built-in font
     Prim32RegisterBuiltinFont(c);
     c->idStackTop = -1;
+    EnsureUiState();
     g = c;
     return c;
 }
@@ -353,7 +444,11 @@ Context* CreateContext(const FontDesc* fd) {
 void DestroyContext(Context* c) {
     if (!c) return;
     Prim32FreeFontAtlas(&c->font);
-    if (g == c) g = nullptr;
+    if (g == c) {
+        g = nullptr;
+        Prim32StateStoreFree(&s_uiState);
+        s_uiStateReady = false;
+    }
     free(c);
 }
 
@@ -406,6 +501,10 @@ void NewFrame(const FrameMem& mem, const IO& io) {
 
     s_itemCount = 0; s_segStart = 0;
     c->curWindow = nullptr;
+    s_childTop = -1;
+    EnsureUiState();
+    if ((c->frameNum & 127u) == 0u && c->frameNum > 180u)
+        Prim32StateStorePrune(&s_uiState, c->frameNum - 180u);
 }
 
 static void FlushLooseSeg() {
@@ -566,6 +665,11 @@ bool IsItemHovered() { return g->lastItem.hovered; }
 bool IsItemActive()  { return g->lastItem.active; }
 
 // -------------------------------------------------------------------- layout
+static float ContentLineX() {
+    if (s_childTop >= 0) return s_childStack[s_childTop].originX;
+    return g->curWindow ? g->curWindow->pos.x + g->style.windowPadding.x : 0.0f;
+}
+
 static void ItemAdd(float w, float h) {
     Window* win = g->curWindow; if (!win) return;
     float x1 = win->cursor.x + w, y1 = win->cursor.y + h;
@@ -582,7 +686,7 @@ static void ItemAdd(float w, float h) {
     win->prevLineH = h > win->lineH ? h : win->lineH;
     win->lineStart = { win->cursor.x, win->cursor.y };
     win->cursor.y = y1 + g->style.itemSpacing.y;
-    win->cursor.x = win->pos.x + g->style.windowPadding.x;
+    win->cursor.x = ContentLineX();
     win->lineH = 0;
 }
 void SameLine(float spacing) {
@@ -598,10 +702,154 @@ Vec2 GetCursorScreenPos() { return g->curWindow ? g->curWindow->cursor : Vec2{ 0
 void SetCursorScreenPos(Vec2 p) { if (g->curWindow) g->curWindow->cursor = p; }
 Vec2 GetContentAvail() {
     Window* w = g->curWindow; if (!w) return { 0, 0 };
+    if (s_childTop >= 0) {
+        const ChildFrame& ch = s_childStack[s_childTop];
+        const float pad = g->style.windowPadding.x;
+        return { ch.vx + ch.vw - pad - w->cursor.x,
+                 ch.vy + ch.vh - pad - w->cursor.y };
+    }
     return { w->pos.x + w->size.x - g->style.windowPadding.x - w->cursor.x,
              w->pos.y + w->size.y - g->style.windowPadding.y - w->cursor.y };
 }
 float GetFrameHeight() { return g->style.frameHeight; }
+
+bool BeginChild(const char* idStr, Vec2 size, uint32_t flags) {
+    Context* c = g;
+    Window* w = c->curWindow;
+    if (!w || s_childTop >= 15) return false;
+    EnsureUiState();
+
+    Vec2 avail = GetContentAvail();
+    if (size.x <= 0) size.x = avail.x > 1 ? avail.x : 100.0f;
+    if (size.y <= 0) size.y = avail.y > 1 ? avail.y : 100.0f;
+
+    uint32_t id = GetID(idStr);
+    Prim32StateEntry* entry = Prim32StateStoreFindOrCreate(&s_uiState, id, c->frameNum);
+    if (!entry) return false;
+
+    const Style& st = c->style;
+    float vx = w->cursor.x, vy = w->cursor.y;
+    float vw = size.x, vh = size.y;
+
+    bool winHover = w->id == c->hoveredWindow;
+    Vec2 m = c->io.mousePos;
+    bool hovered = winHover &&
+        m.x >= vx && m.y >= vy && m.x < vx + vw && m.y < vy + vh;
+
+    if (!(flags & CF_NoBackground))
+        DrawRect(c, vx, vy, vx + vw, vy + vh, st.colors[ZC_FrameBg]);
+    if (flags & CF_Border)
+        DrawRectStroke(c, vx, vy, vx + vw, vy + vh, st.colors[ZC_Border], 0, st.borderSize > 0 ? st.borderSize : 1.0f);
+
+    float padX = st.framePadding.x;
+    float padY = st.framePadding.y;
+    float scrollX = entry->x;
+    float scrollY = entry->y;
+    float originX = vx + padX - scrollX;
+    float originY = vy + padY - scrollY;
+
+    ChildFrame& ch = s_childStack[++s_childTop];
+    ch.id = id; ch.flags = flags; ch.entry = entry;
+    ch.vx = vx; ch.vy = vy; ch.vw = vw; ch.vh = vh;
+    ch.originX = originX; ch.originY = originY;
+    ch.scrollX = scrollX; ch.scrollY = scrollY;
+    ch.parentCursor = w->cursor;
+    ch.parentContentMax = w->contentMax;
+    ch.parentLineStart = w->lineStart;
+    ch.parentLineH = w->lineH; ch.parentPrevLineH = w->prevLineH;
+    ch.hovered = hovered;
+
+    PushClip(vx, vy, vx + vw, vy + vh, true);
+    PushID(idStr);
+    w->cursor = { originX, originY };
+    w->contentMax = w->cursor;
+    w->lineH = w->prevLineH = 0;
+    w->lineStart = w->cursor;
+    return true;
+}
+
+void EndChild() {
+    Context* c = g;
+    Window* w = c->curWindow;
+    if (!w || s_childTop < 0) return;
+    ChildFrame ch = s_childStack[s_childTop--];
+
+    float padX = c->style.framePadding.x;
+    float padY = c->style.framePadding.y;
+    float contentW = w->contentMax.x - ch.originX;
+    float contentH = w->contentMax.y - ch.originY;
+    if (contentW < 0) contentW = 0;
+    if (contentH < 0) contentH = 0;
+    float innerW = ch.vw - padX * 2;
+    float innerH = ch.vh - padY * 2;
+    if (innerW < 1) innerW = 1;
+    if (innerH < 1) innerH = 1;
+
+    // Deepest child ends first: consume wheel if this region can scroll.
+    float maxScrollX = contentW - innerW; if (maxScrollX < 0) maxScrollX = 0;
+    float maxScrollY = contentH - innerH; if (maxScrollY < 0) maxScrollY = 0;
+    if (ch.hovered && c->io.mouseWheel != 0.0f && maxScrollY > 0.0f) {
+        ch.scrollY -= c->io.mouseWheel * 54.0f;
+        c->io.mouseWheel = 0.0f;
+    }
+    if (ch.scrollX < 0) ch.scrollX = 0;
+    if (ch.scrollY < 0) ch.scrollY = 0;
+    if (ch.scrollX > maxScrollX) ch.scrollX = maxScrollX;
+    if (ch.scrollY > maxScrollY) ch.scrollY = maxScrollY;
+
+    if (ch.entry) {
+        ch.entry->x = ch.scrollX;
+        ch.entry->y = ch.scrollY;
+        ch.entry->extentX = contentW;
+        ch.entry->extentY = contentH;
+        ch.entry->viewportX = ch.vx;
+        ch.entry->viewportY = ch.vy;
+        ch.entry->viewportW = ch.vw;
+        ch.entry->viewportH = ch.vh;
+        ch.entry->flags = ch.flags;
+        ch.entry->owner = w->id;
+        ch.entry->depth = (uint32_t)(s_childTop + 1);
+    }
+
+    bool showVBar = (ch.flags & CF_AlwaysVerticalScrollbar) || maxScrollY > 0.5f;
+    if (showVBar && ch.vw > 10 && ch.vh > 10) {
+        float barW = 6.0f;
+        float bx0 = ch.vx + ch.vw - barW - 2.0f;
+        float by0 = ch.vy + 2.0f, by1 = ch.vy + ch.vh - 2.0f;
+        DrawRect(c, bx0, by0, bx0 + barW, by1, ColA(c->style.colors[ZC_FrameBgActive], 160));
+        float track = by1 - by0;
+        float thumbH = track * (innerH / (innerH + maxScrollY));
+        if (thumbH < 12.0f) thumbH = 12.0f;
+        if (thumbH > track) thumbH = track;
+        float t = maxScrollY > 0 ? ch.scrollY / maxScrollY : 0;
+        float ty = by0 + (track - thumbH) * t;
+        DrawRect(c, bx0, ty, bx0 + barW, ty + thumbH, c->style.colors[ZC_SliderGrab]);
+    }
+
+    PopID();
+    PopClip();
+
+    // Restore parent layout and advance past the child box.
+    w->cursor = ch.parentCursor;
+    w->contentMax = ch.parentContentMax;
+    w->lineStart = ch.parentLineStart;
+    w->lineH = ch.parentLineH;
+    w->prevLineH = ch.parentPrevLineH;
+    ItemAdd(ch.vw, ch.vh);
+}
+
+float GetScrollX() { return s_childTop >= 0 ? s_childStack[s_childTop].scrollX : 0.0f; }
+float GetScrollY() { return s_childTop >= 0 ? s_childStack[s_childTop].scrollY : 0.0f; }
+void  SetScrollX(float x) {
+    if (s_childTop < 0) return;
+    s_childStack[s_childTop].scrollX = x;
+    if (s_childStack[s_childTop].entry) s_childStack[s_childTop].entry->x = x;
+}
+void  SetScrollY(float y) {
+    if (s_childTop < 0) return;
+    s_childStack[s_childTop].scrollY = y;
+    if (s_childStack[s_childTop].entry) s_childStack[s_childTop].entry->y = y;
+}
 
 // ------------------------------------------------------------------- windows
 static Vec2 s_nextPos, s_nextSize; static int s_nextPosMode, s_nextSizeMode; // 0=no,1=once,2=always
@@ -672,8 +920,13 @@ bool Begin(const char* name, uint32_t flags) {
     bool focused = (c->activeWindow == id) || (c->hoveredWindow == id);
 
     if (!(flags & WF_NoBackground)) {
-        DrawShadow(c, w->pos.x + 4, w->pos.y + 6, w->pos.x + w->size.x + 4, w->pos.y + w->size.y + 6,
-                   COL32(0, 0, 0, 130), st.windowRounding, 14.0f);
+        // Soft shadows expand by softness*3 in the pixel shader. A 720x860
+        // profiler window becomes ~800k SDF pixels alone. Skip on demand and
+        // for large windows; keep a cheaper halo on normal panels.
+        const bool wantShadow = !(flags & WF_NoShadow) && (w->size.x * w->size.y) < 180000.0f;
+        if (wantShadow)
+            DrawShadow(c, w->pos.x + 3, w->pos.y + 4, w->pos.x + w->size.x + 3, w->pos.y + w->size.y + 4,
+                       COL32(0, 0, 0, 110), st.windowRounding, 8.0f);
         DrawRectRounded(c, w->pos.x, w->pos.y, w->pos.x + w->size.x, w->pos.y + w->size.y,
                         st.colors[ZC_WindowBg], st.windowRounding);
         if (tbh > 0) {
@@ -700,6 +953,7 @@ bool Begin(const char* name, uint32_t flags) {
 void End() {
     Context* c = g;
     Window* w = c->curWindow; if (!w) return;
+    while (s_childTop >= 0) EndChild();   // tolerate unbalanced BeginChild
     PopClip();
     w->primEnd = c->primCount;
     if (w->flags & WF_AutoSize)

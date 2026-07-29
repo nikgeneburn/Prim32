@@ -1,7 +1,8 @@
 // ============================================================================
 // p32prof_ui — the profiler window, drawn with Prim32 itself.
-//   frame-time graph | process CPU/RAM/GPU/VRAM | collapsible CPU scope tree
-//   with self/total/avg/min/max/calls + bars | GPU zones | memory inventory
+//   frame-time graph | process CPU/RAM/GPU/VRAM | system GPU top processes
+//   collapsible CPU scope tree with self/total/avg/min/max/calls + bars
+//   GPU zones | memory inventory
 //   [Copy profiler] puts the full text dump on the clipboard.
 // ============================================================================
 #define WIN32_LEAN_AND_MEAN
@@ -75,7 +76,7 @@ void ShowProfiler(Context* c, bool* open, const char* extraInfo) {
 
     const float winW = 660.0f, winH = 760.0f;
     SetNextWindowSize({ winW, winH }, true);
-    if (!prim32::Begin("Profiler##p32prof")) { prim32::End(); return; }
+    if (!prim32::Begin("Profiler##p32prof", WF_NoShadow)) { prim32::End(); return; }
 
     Window* win = c->curWindow;
     const float cx = win->pos.x + c->style.windowPadding.x;
@@ -151,14 +152,69 @@ void ShowProfiler(Context* c, bool* open, const char* extraInfo) {
           ps.cpuTotalPct, ps.cpuCorePct, ps.cores, ps.threads, ps.handles);
     TextF("RAM  working %.1f MB (peak %.1f) | private %.1f MB | %.0f faults/s",
           ps.wsMB, ps.wsPeakMB, ps.privMB, ps.pageFaultsPerSec);
+    {
+        float busyMs = GetGpuBusyMs(), busyPct = GetGpuBusyPctOfFrame();
+        TextF("GPU  busy  %.3f ms = %.1f%% of frame  (GPU timestamps; trust this)", busyMs, busyPct);
+    }
     if (ps.gpuValid)
-        TextF("GPU  3D %.1f%% | copy %.1f%% | compute %.1f%% | video %.1f%% | other(%s) %.1f%%",
+        TextF("GPU  PDH   3D %.1f%% | copy %.1f%% | compute %.1f%% | video %.1f%% | other(%s) %.1f%%  (OS estimate)",
               ps.gpu3D, ps.gpuCopy, ps.gpuCompute, ps.gpuVideo, OtherEngineName(), ps.gpuOther);
     else
-        TextColored(c->style.colors[ZC_TextDim], "GPU  engine utilization warming up / unavailable");
+        TextColored(c->style.colors[ZC_TextDim], "GPU  PDH: warming up / unavailable");
+    {
+        const GpuSystemStats& gs = GetGpuSystemStats();
+        if (gs.valid)
+            TextF("GPU  sys   3D %.1f%% | copy %.1f%% | compute %.1f%% | video %.1f%% | other %.1f%% | all %.1f%%  (%d procs on this adapter)",
+                  gs.total3D, gs.totalCopy, gs.totalCompute, gs.totalVideo, gs.totalOther, gs.totalAll, gs.processCount);
+        else
+            TextColored(c->style.colors[ZC_TextDim], "GPU  system total: warming up / unavailable");
+    }
     if (ps.vramValid)
         TextF("VRAM %.0f MB / %.0f MB budget | shared %.0f / %.0f MB",
               ps.vramMB, ps.vramBudgetMB, ps.sharedMB, ps.sharedBudgetMB);
+
+    // Top processes are optional: the full table is thousands of glyph prims/frame.
+    static bool showGpuProcs = false;
+    Checkbox("show GPU top processes (PDH)##sgp", &showGpuProcs);
+    if (showGpuProcs) {
+        SectionLabel(c, "GPU TOP PROCESSES (this adapter)");
+        const GpuProcess* gp; int gn = GetGpuProcesses(&gp);
+        if (!gn) {
+            TextColored(c->style.colors[ZC_TextDim], "(waiting for PDH samples)");
+        } else {
+            char hdr[160];
+            snprintf(hdr, sizeof(hdr), "%6s %6s %6s %6s %6s %6s %8s",
+                     "total", "3D", "copy", "comp", "video", "other", "dedicMB");
+            Vec2 ts = TextSize(c, hdr);
+            Vec2 p = GetCursorScreenPos();
+            DrawText(c, cx + cw - ts.x - 4, p.y, c->style.colors[ZC_TextDim], hdr);
+            DrawText(c, cx, p.y, c->style.colors[ZC_TextDim], "process");
+            Dummy({ cw, ROW_H });
+
+            float tmax = 0.001f;
+            for (int i = 0; i < gn; i++) if (gp[i].utilTotal > tmax) tmax = gp[i].utilTotal;
+            for (int i = 0; i < gn; i++) {
+                const GpuProcess& g = gp[i];
+                Vec2 rp = GetCursorScreenPos();
+                float frac = g.utilTotal / tmax;
+                Col bar = g.isSelf ? COL32(90, 180, 120, 255) : COL32(90, 140, 220, 255);
+                DrawRect(c, cx, rp.y, cx + cw * (frac > 1 ? 1 : frac), rp.y + ROW_H - 2, ColA(bar, 48));
+                char name[64];
+                if (g.isSelf)
+                    snprintf(name, sizeof(name), "%s  <- this", g.name);
+                else
+                    snprintf(name, sizeof(name), "%s", g.name);
+                Col nameCol = g.isSelf ? COL32(160, 230, 180, 255) : c->style.colors[ZC_Text];
+                DrawText(c, cx + 2, rp.y, nameCol, name);
+                char row[128];
+                snprintf(row, sizeof(row), "%5.1f%% %5.1f%% %5.1f%% %5.1f%% %5.1f%% %5.1f%% %8.1f",
+                         g.utilTotal, g.util3D, g.utilCopy, g.utilCompute, g.utilVideo, g.utilOther, g.dedicatedMB);
+                Vec2 rts = TextSize(c, row);
+                DrawText(c, cx + cw - rts.x - 4, rp.y, c->style.colors[ZC_Text], row);
+                Dummy({ cw, ROW_H });
+            }
+        }
+    }
     {
         MemDrift md = GetMemDrift();
         if (md.hasStep)

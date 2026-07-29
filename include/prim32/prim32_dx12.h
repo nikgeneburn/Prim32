@@ -47,6 +47,13 @@ PRIM32_API uint32_t       RegisterTexture(ID3D12Resource* tex, DXGI_FORMAT srvFo
 // (framesInFlight frames latent).
 PRIM32_API void           GpuZoneBegin(ID3D12GraphicsCommandList* cmd, const char* name);
 PRIM32_API void           GpuZoneEnd(ID3D12GraphicsCommandList* cmd);
+// Timestamp zones are not free: ~2 EndQuery per zone plus one ResolveQueryData
+// and a readback every frame, and the resolve serializes against the draws.
+// That is worth it while you are looking at the profiler and pure overhead when
+// you are not. Latched at NewFrame() so a frame never records a half-open zone.
+// Default: on.
+PRIM32_API void           SetGpuZonesEnabled(bool enabled);
+PRIM32_API bool           GetGpuZonesEnabled();
 PRIM32_API GpuStats       GetGpuStats();
 
 } // namespace prim32_dx12

@@ -6,8 +6,10 @@
 //   GPU  : named timestamp zones pushed by the D3D12 backend (per draw range).
 //   RAM  : process working set / private bytes / page faults + an inventory
 //          of every tracked allocation ("what uses how much").
-//   CPU% : process time vs wall time.   GPU%: per-process engine utilization
-//          via PDH "GPU Engine" counters (same source Task Manager uses).
+//   CPU% : process time vs wall time.   GPU%: this-process + system-wide engine
+//          utilization via PDH "GPU Engine" counters (same source Task Manager
+//          uses), plus a ranked list of top GPU processes and their dedicated
+//          GPU memory so you can see who is driving machine-wide GPU load.
 //   VRAM : local/shared usage + budget (DXGI).
 //
 //   Dump(): the whole thing as text.  CopyToClipboard(): one-click export.
@@ -64,10 +66,26 @@ struct ProcStats {
     uint32_t threads, handles;
     double   wsMB, wsPeakMB, privMB;     // working set, peak, private commit
     float    pageFaultsPerSec;
-    float    gpu3D, gpuCopy, gpuCompute, gpuVideo, gpuOther;  // % per engine
+    float    gpu3D, gpuCopy, gpuCompute, gpuVideo, gpuOther;  // this process %
     bool     gpuValid;
     double   vramMB, vramBudgetMB, sharedMB, sharedBudgetMB;
     bool     vramValid;
+};
+// Machine-wide GPU load (sum of every process's PDH engine counters).
+struct GpuSystemStats {
+    float total3D, totalCopy, totalCompute, totalVideo, totalOther;
+    float totalAll;                      // sum of the five engine buckets
+    int   processCount;                  // processes with any non-zero engine use
+    bool  valid;
+};
+// One row in the ranked "who is using the GPU" table.
+struct GpuProcess {
+    uint32_t pid;
+    char     name[48];                   // exe basename, or "pid_N" if unknown
+    float    util3D, utilCopy, utilCompute, utilVideo, utilOther;
+    float    utilTotal;                  // sum of engine buckets for this process
+    double   dedicatedMB;                // GPU Process Memory dedicated usage
+    bool     isSelf;
 };
 void             SampleProcess();        // call every frame; sampled asynchronously at ~2 Hz
 // Leak detector: linear drift of private bytes / VRAM over the sample ring.
@@ -78,8 +96,10 @@ struct MemDrift {
     float stepRamMB, stepVramMB, stepAgoSec;
     bool  hasStep;
 };
-MemDrift         GetMemDrift();
-const ProcStats& GetProcStats();
+MemDrift              GetMemDrift();
+const ProcStats&      GetProcStats();
+const GpuSystemStats& GetGpuSystemStats();
+int                   GetGpuProcesses(const GpuProcess** out);  // top consumers, util desc
 
 // ------------------------------------------------- pushed by the backend
 struct GpuZone { const char* name; float ms; int depth; };
@@ -87,10 +107,18 @@ void        SetGpuZones(const GpuZone* zones, int count);
 int         GetGpuZones(const GpuZone** out);
 struct ZoneStats { float avgMs, minMs, maxMs; };
 bool        GetGpuZoneWindow(const char* name, ZoneStats* out);  // window stats
+// Sum of root-level GPU timestamp zones (Clear + UI pass, etc.). This is the
+// real work; PDH process % is an OS estimate and often higher with vsync/downclocks.
+float       GetGpuBusyMs();
+float       GetGpuBusyPctOfFrame();  // busyMs / frameMs * 100
 void        SetVideoMemory(double vramMB, double vramBudgetMB,
                            double sharedMB, double sharedBudgetMB);
 void        SetAdapterName(const char* utf8);
 const char* GetAdapterName();
+// DXGI/D3D adapter LUID so PDH GPU% is taken from THIS GPU only (hybrid iGPU+dGPU).
+// Pack as ((uint64_t)HighPart << 32) | (uint32_t)LowPart. 0 = auto (busiest adapter).
+void        SetAdapterLuid(uint64_t luid);
+uint64_t    GetAdapterLuid();
 const char* OtherEngineName();   // label of the biggest unclassified GPU engine
 
 // --------------------------------------------------------- memory inventory
@@ -102,8 +130,12 @@ uint64_t MemTotal();
 // ------------------------------------------------------------------ export
 int  Dump(char* buf, int cap, const char* extraInfo);  // returns length
 bool CopyToClipboard(const char* extraInfo);           // full dump -> clipboard
+// Full dump -> text file. append=false truncates, true adds a run to the end
+// (handy for A/B runs: one file, two blocks, diffable).
+bool DumpToFile(const char* path, const char* extraInfo, bool append = false);
 void SetCsvLog(bool enabled);                          // prim32_profile.csv, 1 row/s
 bool GetCsvLog();
+void SetCsvPath(const char* path);                     // default "prim32_profile.csv"
 
 } // namespace p32prof
 

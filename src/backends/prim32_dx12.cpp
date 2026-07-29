@@ -58,11 +58,16 @@ SamplerState SLin    : register(s0);
 #define T_IMAGE     7
 #define T_SHADOW    8
 
+// Coverage AA blended into a non-linear render target renders light-on-dark
+// text noticeably thinner than the outline actually is. Lift partial coverage
+// to compensate. 1.0 = off; lower = heavier text.
+#define GLYPH_GAMMA 0.80
+
 struct V2P {
     float4 pos  : SV_Position;
     float2 uv   : TEXCOORD0;
     nointerpolation float4 c0   : COLOR0;
-    nointerpolation float4 c1   : COLOR1;
+    nointerpolation uint   c1   : COLOR1; // packed gradient-bottom color (0 = no gradient)
     nointerpolation float4 geo  : GEO;    // center.xy, half.xy (LINE: endpoints)
     nointerpolation float2 par  : PAR;    // pa=radius, pb=thickness/softness
     nointerpolation uint2  meta : META;   // x=type, y=texslot
@@ -72,9 +77,10 @@ float4 UnpackColor(uint c) {
     return float4(c & 0xff, (c >> 8) & 0xff, (c >> 16) & 0xff, c >> 24) * (1.0 / 255.0);
 }
 
-V2P VSMain(uint vid : SV_VertexID) {
-    uint pi = vid / 6;
-    uint corner = vid - pi * 6;
+// One instance per primitive, 4 vertices as a triangle strip. Six vertices per
+// quad would run the whole prim decode (a 32-byte structured load from the
+// upload heap, plus the clip fetch) 50% more often for the same two triangles.
+V2P VSMain(uint vid : SV_VertexID, uint pi : SV_InstanceID) {
     Prim p = Prims[uBase + pi];
 
     uint type = p.meta & 15u;
@@ -91,7 +97,7 @@ V2P VSMain(uint vid : SV_VertexID) {
         float pad = pb * 0.5 + 1.5;
         r = float4(min(rect.xy, rect.zw) - pad, max(rect.xy, rect.zw) + pad);
     } else if (type == T_SHADOW) {
-        r += float4(-pb, -pb, pb, pb) * 3.0;
+        r += float4(-pb, -pb, pb, pb) * 2.0;
     }
 
     // vertex-shader clipping: clamp the quad, zero scissor changes ever
@@ -99,7 +105,7 @@ V2P VSMain(uint vid : SV_VertexID) {
     float4 rc = float4(max(r.xy, cl.xy), min(r.zw, cl.zw));
     if (rc.z <= rc.x || rc.w <= rc.y) rc = 0;          // culled: zero-area
 
-    float2 cw = float2((0x1A >> corner) & 1, (0x34 >> corner) & 1);
+    float2 cw = float2(vid & 1u, (vid >> 1) & 1u);     // strip corners: 00 10 01 11
     float2 pos = lerp(rc.xy, rc.zw, cw);
 
     // uv remap through the ORIGINAL rect so clamping keeps texture registration
@@ -111,7 +117,7 @@ V2P VSMain(uint vid : SV_VertexID) {
     o.pos  = float4(pos.x * uScale.x - 1.0, 1.0 - pos.y * uScale.y, 0.5, 1.0);
     o.uv   = lerp(uvA, uvB, t);
     o.c0   = UnpackColor(p.color);
-    o.c1   = UnpackColor(p.uv1);
+    o.c1   = p.uv1;                       // unpacked in the PS only when it is used
     o.geo  = (type == T_LINE) ? rect
            : float4((rect.xy + rect.zw) * 0.5, (rect.zw - rect.xy) * 0.5);
     o.par  = float2(pa, pb);
@@ -134,9 +140,14 @@ float4 PSMain(V2P i) : SV_Target {
     if (type == T_RECT) {
         // solid: fastest possible path
     } else if (type == T_GLYPH) {
-        a = Tex[NonUniformResourceIndex(i.meta.y)].Sample(SLin, i.uv).r;
+        // Built-in atlas is almost always slot 0; avoid NonUniform on the hot path.
+        float cov;
+        if (i.meta.y == 0) cov = Tex[0].Sample(SLin, i.uv).r;
+        else cov = Tex[NonUniformResourceIndex(i.meta.y)].Sample(SLin, i.uv).r;
+        a = pow(max(cov, 1e-5), GLYPH_GAMMA);
     } else if (type == T_IMAGE) {
-        col *= Tex[NonUniformResourceIndex(i.meta.y)].Sample(SLin, i.uv);
+        if (i.meta.y == 0) col *= Tex[0].Sample(SLin, i.uv);
+        else col *= Tex[NonUniformResourceIndex(i.meta.y)].Sample(SLin, i.uv);
     } else if (type == T_LINE) {
         float2 pa2 = px - i.geo.xy, ba = i.geo.zw - i.geo.xy;
         float h = saturate(dot(pa2, ba) / max(dot(ba, ba), 1e-6));
@@ -151,9 +162,9 @@ float4 PSMain(V2P i) : SV_Target {
         } else {
             d = SdRoundBox(px - i.geo.xy, i.geo.zw, min(i.par.x, min(i.geo.z, i.geo.w)));
         }
-        if (i.c1.a > 0.0) {   // vertical gradient
+        if (i.c1 >= 0x01000000u) {   // vertical gradient (packed alpha > 0)
             float t = saturate((px.y - (i.geo.y - i.geo.w)) / max(i.geo.w * 2.0, 1e-6));
-            col = lerp(col, i.c1, t);
+            col = lerp(col, UnpackColor(i.c1), t);
         }
         if (type == T_RSTROKE || type == T_CSTROKE)
             d = abs(d + i.par.y * 0.5) - i.par.y * 0.5;   // stroke kept inside bounds
@@ -207,6 +218,8 @@ static struct {
     uint32_t                 uiZone[MAX_FRAMES];
     uint32_t                 tsUsed;
     int                      zoneStack[8]; int zoneSp;
+    bool                     zonesWanted;      // requested by the app
+    bool                     zonesActive;      // latched for the frame in flight
     IDXGIAdapter3*           adapter3;
     uint64_t                 lastVramMs;
     // texture slots (font atlases + images); owned resources released here
@@ -559,6 +572,7 @@ bool Init(prim32::Context* ctx, const InitDesc& desc) {
     S.maxTextures = desc.maxTextures ? desc.maxTextures : MAX_TEXTURES;
     if (S.maxTextures > MAX_TEXTURES) S.maxTextures = MAX_TEXTURES;
     S.srvStride = S.device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+    S.zonesWanted = S.zonesActive = true;
 
     if (FAILED(S.device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&S.fence)))) return false;
     S.fenceEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
@@ -601,8 +615,11 @@ bool Init(prim32::Context* ctx, const InitDesc& desc) {
     // adapter interface: VRAM usage/budget + name for the profiler
     IDXGIFactory4* fac = nullptr;
     if (SUCCEEDED(CreateDXGIFactory1(IID_PPV_ARGS(&fac)))) {
+        LUID luid = S.device->GetAdapterLuid();
+        // Pin PDH GPU% to this adapter only (hybrid iGPU+dGPU machines double-count otherwise).
+        p32prof::SetAdapterLuid(((uint64_t)(uint32_t)luid.HighPart << 32) | (uint32_t)luid.LowPart);
         IDXGIAdapter3* ad = nullptr;
-        if (SUCCEEDED(fac->EnumAdapterByLuid(S.device->GetAdapterLuid(), IID_PPV_ARGS(&ad)))) {
+        if (SUCCEEDED(fac->EnumAdapterByLuid(luid, IID_PPV_ARGS(&ad)))) {
             S.adapter3 = ad;
             DXGI_ADAPTER_DESC d = {};
             ad->GetDesc(&d);
@@ -681,10 +698,15 @@ prim32::FrameMem NewFrame() {
         }
         if (m) p32prof::SetGpuZones(out, m);
     }
+    if (!S.zonesWanted && S.zonesActive) {      // last frame with zones: clear the UI
+        S.stats.gpuMs = 0;
+        p32prof::SetGpuZones(nullptr, 0);
+    }
     S.zoneCount[S.frameIdx] = 0;
     S.uiZone[S.frameIdx] = 0;
     S.tsUsed = 0;
     S.zoneSp = 0;
+    S.zonesActive = S.zonesWanted;   // latch: no half-open zones if toggled mid-frame
 
     // VRAM usage/budget (cheap, but no need for more than ~2 Hz)
     if (S.adapter3) {
@@ -794,7 +816,10 @@ void Render(prim32::DrawData* dd, ID3D12GraphicsCommandList* cmd) {
     cmd->SetGraphicsRootSignature(S.rootSig);
     cmd->SetDescriptorHeaps(1, &S.srvHeap);
     cmd->SetGraphicsRootDescriptorTable(3, S.srvHeap->GetGPUDescriptorHandleForHeapStart());
-    cmd->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    // Strip topology + instancing: 4 vertices per prim instead of 6. Primitive
+    // assembly restarts the strip at every instance, so each prim is still its
+    // own pair of triangles.
+    cmd->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
 
     D3D12_GPU_VIRTUAL_ADDRESS base = f.buf->GetGPUVirtualAddress();
     const D3D12_GPU_VIRTUAL_ADDRESS ringVA = base + CLIP_BYTES;
@@ -819,7 +844,7 @@ void Render(prim32::DrawData* dd, ID3D12GraphicsCommandList* cmd) {
         cb.basePrim = r.start;
         cb.clipBase = r.clipBase;
         cmd->SetGraphicsRoot32BitConstants(0, 8, &cb, 0);
-        cmd->DrawInstanced(r.count * 6, 1, 0, 0);
+        cmd->DrawInstanced(4, r.count, 0, 0);
         GpuZoneEnd(cmd);
     }
 
@@ -840,8 +865,11 @@ void NotifyExecuted() {
     S.stats.bytesStreamed = S.pendingBytes;
 }
 
+void SetGpuZonesEnabled(bool e) { S.zonesWanted = e; }
+bool GetGpuZonesEnabled() { return S.zonesWanted; }
+
 void GpuZoneBegin(ID3D12GraphicsCommandList* cmd, const char* name) {
-    if (!S.queryHeap || S.zoneSp >= 8) return;
+    if (!S.zonesActive || !S.queryHeap || S.zoneSp >= 8) return;
     uint32_t fi = S.frameIdx;
     if (S.zoneCount[fi] >= MAX_GPU_ZONES || S.tsUsed + 2 > TS_PER_FRAME) return;
     uint32_t z = S.zoneCount[fi]++;
@@ -852,7 +880,7 @@ void GpuZoneBegin(ID3D12GraphicsCommandList* cmd, const char* name) {
 }
 
 void GpuZoneEnd(ID3D12GraphicsCommandList* cmd) {
-    if (!S.queryHeap || S.zoneSp <= 0) return;
+    if (!S.zonesActive || !S.queryHeap || S.zoneSp <= 0) return;
     uint32_t fi = S.frameIdx;
     auto& rec = S.zones[fi][S.zoneStack[--S.zoneSp]];
     if (S.tsUsed >= TS_PER_FRAME) return;

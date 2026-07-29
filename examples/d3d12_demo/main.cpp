@@ -12,9 +12,12 @@
 #define _WIN32_WINNT 0x0601
 #endif
 #include <windows.h>
+#include <shellapi.h>    // CommandLineToArgvW
 #include <d3d12.h>
 #include <dxgi1_6.h>
 #include <stdio.h>
+#include <stdlib.h>      // _wtoi / _wtof
+#include <wchar.h>       // wcscmp
 #include <math.h>
 #include <emmintrin.h>   // SSE2: baseline on x64
 #ifdef DrawText
@@ -138,11 +141,34 @@ static bool  s_bigQuads = false;
 static bool  s_vsync = false;
 static bool  s_extraWindows = false;
 static bool  s_profiler = true;
+static bool  s_childDemo = false;
+// Per-frame timestamp queries + resolve. Only useful while the profiler is up.
+static bool  s_gpuZones = true;
+
+// ---- profile logging -------------------------------------------------------
+// F10 writes a dump at any time. For scripted / A-B runs the command line can
+// warm up for N seconds, write the dump, and quit -- so two builds can be
+// compared from files instead of by eye. See ParseArgs().
+static char  s_dumpPath[260] = "prim32_profile.txt";
+static bool  s_dumpAppend = false;
+static char  s_runLabel[128] = "";
+static float s_dumpAfter = 0.0f;    // 0 = never (F10 only)
+static float s_exitAfter = 0.0f;    // 0 = run until closed
+static bool  s_dumped = false;
+// Latest "res ... | prims ..." banner, shared by the profiler window and dumps.
+static char  s_extraInfo[320] = "";
+
+static void WriteDump() {
+    char info[460];
+    if (s_runLabel[0]) snprintf(info, sizeof(info), "run: %s\n%s", s_runLabel, s_extraInfo);
+    else               snprintf(info, sizeof(info), "%s", s_extraInfo);
+    p32prof::DumpToFile(s_dumpPath, info, s_dumpAppend);
+}
 
 // ---- efficiency governor: highest fps that fits in a CPU/GPU budget ----
 static bool  s_budget = false;
 static float s_budgetCpu = 1.0f;    // % of the whole machine (Task-Manager style)
-static float s_budgetGpu = 1.0f;    // % of the GPU (3D engine busy)
+static float s_budgetGpu = 1.0f;    // % of the GPU (timestamp busy / frame period)
 static float s_trimCpu = 1.0f, s_trimGpu = 1.0f;   // feedback correction
 static float s_lastSleepMs = 0, s_lastWaitMs = 0;
 static float s_activeMs = 0.5f;     // EMA of real CPU work per frame (wall - waits)
@@ -203,21 +229,24 @@ static void GovernorSleep() {
         s_trimCpu = 1.0f; s_trimGpu = 1.0f; nextDue = 0;
     }
     const p32prof::ProcStats& ps = p32prof::GetProcStats();
-    const p32prof::GpuZone* z; int zn = p32prof::GetGpuZones(&z);
-    float gpuMs = 0, gpuMinMs = 0;
-    for (int i = 0; i < zn; i++) {
-        if (z[i].depth != 0) continue;
-        gpuMs += z[i].ms;
-        p32prof::ZoneStats zs;
-        if (p32prof::GetGpuZoneWindow(z[i].name, &zs)) gpuMinMs += zs.minMs;
-    }
+    float gpuMs = p32prof::GetGpuBusyMs();
     if (gpuMs > 0.0f) s_gpuCostMs += (gpuMs - s_gpuCostMs) * 0.3f;
 
+    // Prefer windowed min of root zones so idle downclocks do not explode period.
+    float gpuMinMs = 0;
+    const p32prof::GpuZone* z; int zn = p32prof::GetGpuZones(&z);
+    for (int i = 0; i < zn; i++) {
+        if (z[i].depth != 0) continue;
+        p32prof::ZoneStats zs;
+        if (p32prof::GetGpuZoneWindow(z[i].name, &zs) && zs.minMs > 0)
+            gpuMinMs += zs.minMs;
+    }
+
     int cores = ps.cores > 0 ? ps.cores : 1;
-    // GPU duty cycle from the windowed MINIMUM zone cost — the cost at the
-    // highest clock recently reached. Governing on instantaneous cost lets
-    // idle downclocking (~10x slower) drag the period into single-digit fps.
+    // period = cost / budget: 0.9 ms work at 1% budget => 90 ms frames (~11 fps),
+    // wall-clock GPU duty ~1% (what Task Manager used to show when "idle").
     float gpuCost = gpuMinMs > 0.01f ? gpuMinMs : s_gpuCostMs;
+    if (gpuCost < 0.05f) gpuCost = 0.05f;
     float pGpu = gpuCost / (s_budgetGpu * 0.01f);
     // CPU: feed-forward + small clamped trim vs measured process usage
     // (covers driver threads etc.). Deadband stops integrator windup.
@@ -596,9 +625,11 @@ static void BuildUI(Context* c, float time, float fps, float frameMs) {
             float gfps = s_periodMs > 0.01f ? 1000.0f / s_periodMs : 0.0f;
             TextF("fits in budget: %.1f fps  (period %.2f ms, sleep %.2f ms)", gfps, s_periodMs, s_lastSleepMs);
             TextF("frame cost: CPU %.3f ms | GPU %.3f ms", s_activeMs, s_gpuCostMs);
-            TextF("measured: CPU %.2f%% of machine | GPU 3D %.2f%%", eps.cpuTotalPct, eps.gpu3D);
+            TextF("measured: CPU %.2f%% of machine | GPU busy %.2f%% of frame",
+                  eps.cpuTotalPct, p32prof::GetGpuBusyPctOfFrame());
             TextColored(COL32(140, 146, 158, 255), "note: at low duty the GPU downclocks, so ms/frame rises");
         }
+        Checkbox("child scroll demo##chd", &s_childDemo);
         Separator();
 
         TextColored(COL32(140, 146, 158, 255), "Widget sanity check");
@@ -630,7 +661,7 @@ static void BuildUI(Context* c, float time, float fps, float frameMs) {
     {   P32PROF_SCOPE("DrawList demo");
         ShowDrawListDemo(c);
     }
-    ShowChildDemo();
+    if (s_childDemo) ShowChildDemo();
 
     {   // foreground layer: arbitrary drawing above ALL windows
         BeginLayer(LAYER_FOREGROUND);
@@ -645,9 +676,8 @@ static void BuildUI(Context* c, float time, float fps, float frameMs) {
     }
 
     {   P32PROF_SCOPE("Profiler window");
-        static char extra[256];
         Stats stp = GetStats();
-        snprintf(extra, sizeof(extra),
+        snprintf(s_extraInfo, sizeof(s_extraInfo),
                  "res %dx%d | prims %u | draws %u | streamed %.1f MB/frame | vsync %s | stress mode %d x %u"
                  " | budget %s (cpu %.2f%%, gpu %.2f%%, period %.2f ms)\nbound by: %s",
                  g_width, g_height, stp.prims, stp.ranges,
@@ -655,7 +685,7 @@ static void BuildUI(Context* c, float time, float fps, float frameMs) {
                  s_vsync ? "on" : "off", s_mode, StressCount(),
                  s_budget ? "ON" : "off", s_budgetCpu, s_budgetGpu, s_periodMs,
                  BottleneckVerdict());
-        p32prof::ShowProfiler(c, &s_profiler, extra);
+        p32prof::ShowProfiler(c, &s_profiler, s_extraInfo);
     }
 
     // topmost overlay
@@ -679,6 +709,7 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
         g_mouseWheel += GET_WHEEL_DELTA_WPARAM(wp) / 120.0f;
         return 0;
     case WM_KEYDOWN:
+        if (wp == VK_F10) WriteDump();
         if (wp == VK_F11) {
             static WINDOWPLACEMENT wpPrev = { sizeof(wpPrev) };
             static bool fs = false;
@@ -708,8 +739,55 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
     return DefWindowProcW(h, m, wp, lp);
 }
 
+// ------------------------------------------------------------- command line
+// Scripted benchmarking, e.g. compare two builds without touching the UI:
+//   Prim32Demo.exe --label baseline --dump ab.txt --append \
+//                  --mode 1 --count-exp 60 --warmup 8 --exit-after 9
+// Every stress knob is also a checkbox/slider in the demo; these just make a
+// run reproducible from a script.
+static void ParseArgs() {
+    int argc = 0;
+    LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
+    if (!argv) return;
+    auto narrow = [](const wchar_t* w, char* out, int cap) {
+        WideCharToMultiByte(CP_UTF8, 0, w, -1, out, cap, nullptr, nullptr);
+    };
+    for (int i = 1; i < argc; i++) {
+        const wchar_t* a = argv[i];
+        const bool hasNext = i + 1 < argc;
+        auto nextF = [&]() { return hasNext ? (float)_wtof(argv[++i]) : 0.0f; };
+        auto nextI = [&]() { return hasNext ? _wtoi(argv[++i]) : 0; };
+        if      (!wcscmp(a, L"--dump")       && hasNext) narrow(argv[++i], s_dumpPath, sizeof(s_dumpPath));
+        else if (!wcscmp(a, L"--label")      && hasNext) narrow(argv[++i], s_runLabel, sizeof(s_runLabel));
+        else if (!wcscmp(a, L"--append"))               s_dumpAppend = true;
+        else if (!wcscmp(a, L"--warmup"))               s_dumpAfter = nextF();
+        else if (!wcscmp(a, L"--exit-after"))           s_exitAfter = nextF();
+        else if (!wcscmp(a, L"--mode"))                 s_mode = nextI();
+        else if (!wcscmp(a, L"--count-exp"))            s_countExp = nextI();
+        else if (!wcscmp(a, L"--width"))                g_width = nextI();
+        else if (!wcscmp(a, L"--height"))               g_height = nextI();
+        else if (!wcscmp(a, L"--no-animate"))           s_animate = false;
+        else if (!wcscmp(a, L"--big-quads"))            s_bigQuads = true;
+        else if (!wcscmp(a, L"--vsync"))                s_vsync = true;
+        else if (!wcscmp(a, L"--no-profiler"))          s_profiler = false;
+        else if (!wcscmp(a, L"--no-gpu-zones"))         s_gpuZones = false;
+        else if (!wcscmp(a, L"--csv") && hasNext) {
+            char p[260]; narrow(argv[++i], p, sizeof(p));
+            p32prof::SetCsvPath(p); p32prof::SetCsvLog(true);
+        }
+    }
+    if (s_mode < 0) s_mode = 0; else if (s_mode > 6) s_mode = 6;
+    if (s_countExp < 0) s_countExp = 0; else if (s_countExp > 100) s_countExp = 100;
+    if (g_width < 320) g_width = 320;
+    if (g_height < 240) g_height = 240;
+    // --exit-after without --warmup still gets a dump, just before quitting
+    if (s_exitAfter > 0 && s_dumpAfter <= 0) s_dumpAfter = s_exitAfter;
+    LocalFree(argv);
+}
+
 // ----------------------------------------------------------------------- main
 int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR, int) {
+    ParseArgs();
     { // DPI awareness without requiring newer SDK headers
         typedef BOOL(WINAPI* Fn)(void);
         if (Fn f = (Fn)(void*)GetProcAddress(GetModuleHandleW(L"user32.dll"), "SetProcessDPIAware")) f();
@@ -790,6 +868,11 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR, int) {
             s_lastWaitMs = (float)((w1.QuadPart - w0.QuadPart) * 1000.0 / (double)qpf.QuadPart);
         }
 
+        // Timestamp zones cost ~2 queries per zone plus a resolve every frame;
+        // only pay for them while something consumes them. The budget governor
+        // feeds off GetGpuBusyMs(), so it needs them even with the window closed.
+        prim32_dx12::SetGpuZonesEnabled(s_gpuZones && (s_profiler || s_budget));
+
         // backend frame slot (also publishes last GPU zone results)
         FrameMem mem;
         {
@@ -869,6 +952,10 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR, int) {
 
         p32prof::SampleProcess();
         p32prof::FrameMark();
+
+        // scripted run: dump once the numbers have settled, then optionally quit
+        if (s_dumpAfter > 0 && !s_dumped && time >= s_dumpAfter) { s_dumped = true; WriteDump(); }
+        if (s_exitAfter > 0 && time >= s_exitAfter) break;
     }
 
     WaitIdle();

@@ -226,7 +226,9 @@ The included profiler provides:
 - Process RAM usage
 - Page-fault rate
 - Thread and handle counts
-- Per-process GPU engine usage
+- Per-process GPU engine usage (this process)
+- System-wide GPU engine totals
+- Top GPU processes ranked by utilization (name, engine split, dedicated VRAM)
 - VRAM usage and budget
 - Shared GPU memory usage and budget
 - Allocation inventory
@@ -1035,10 +1037,9 @@ Tracked data includes:
 - Peak working set
 - Private committed memory
 - Page faults per second
-- GPU 3D usage
-- GPU copy usage
-- GPU compute usage
-- GPU video usage
+- GPU 3D / copy / compute / video usage for this process
+- System-wide GPU engine totals and active process count
+- Top GPU processes (PDH utilization + dedicated GPU memory)
 - Local VRAM usage
 - Local VRAM budget
 - Shared GPU memory usage

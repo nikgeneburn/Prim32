@@ -145,16 +145,18 @@ struct FontAtlas {
     uint32_t  pageSlot;              // texture slot of the page being filled
     int       pageCount;
     uint32_t  pageSlots[8];          // every page's slot (destroy/inspection)
-    // metrics
+    // metrics, whole pixels: glyph bitmaps are stored 1:1 with screen pixels,
+    // so fractional metrics would push the pen off the grid (see DrawTextAtlas).
     float ascent, descent, lineHeight, size;
-    // kerning (BMP pairs, sorted)
+    // kerning (BMP pairs, sorted), in whole pixels
     uint32_t kernCount;
     uint32_t* kernKeys;              // (a<<16)|b
     float*    kernVals;
+    int8_t*   kernAscii;             // dense 95x95 table for cp 32..126; null = no ASCII pairs
     // rasterizer binding (GDI: dc/font/memHandle — FreeType: library/face/data)
     void* rasterA; void* rasterB; void* rasterC;
     int   rasterKind;                // 0 = GDI, 1 = FreeType
-    int   rasterScale;               // GDI supersampling factor; 1 = native
+    int   rasterScale;               // always 1 (glyphs rasterize at their final size)
 };
 
 // Encode one codepoint as UTF-8 (for icon fonts: EncodeUtf8(0xE700, buf)).
@@ -177,6 +179,11 @@ struct IO {
     float mouseWheel;
     float deltaTime;
 };
+
+// Poll mouse buttons/position via GetAsyncKeyState / GetCursorPos.
+// hwnd may be null (screen coords); otherwise pointer is converted to client space.
+// Mouse wheel is event-based on Win32: accumulate WM_MOUSEWHEEL into io.mouseWheel yourself.
+PRIM32_API IO PollWin32Input(void* hwnd, Vec2 displaySize, float deltaTime);
 
 // --------------------------------------------------------------------- style
 enum ColorId : int {
@@ -203,6 +210,7 @@ enum WindowFlags : uint32_t {
     WF_AutoSize    = 1 << 3,
     WF_Topmost     = 1 << 4,    // always drawn last (overlays)
     WF_NoBringToFront = 1 << 5,
+    WF_NoShadow    = 1 << 6,    // skip soft drop shadow (big windows: large fill cost)
 };
 
 struct Window {
@@ -494,6 +502,21 @@ PRIM32_API bool  Begin(const char* name, uint32_t flags = 0);
 PRIM32_API void  End();
 PRIM32_API void  SetNextWindowPos(Vec2 pos, bool always = false);
 PRIM32_API void  SetNextWindowSize(Vec2 size, bool always = false);
+
+// Nested clipped regions with persistent scroll (by id). Zero width/height fills
+// the remaining parent content area on that axis.
+enum ChildFlags : uint32_t {
+    CF_None                    = 0,
+    CF_Border                  = 1 << 0,
+    CF_NoBackground            = 1 << 1,
+    CF_AlwaysVerticalScrollbar = 1 << 2,
+};
+PRIM32_API bool  BeginChild(const char* id, Vec2 size, uint32_t flags = 0);
+PRIM32_API void  EndChild();
+PRIM32_API float GetScrollX();
+PRIM32_API float GetScrollY();
+PRIM32_API void  SetScrollX(float x);
+PRIM32_API void  SetScrollY(float y);
 
 PRIM32_API void  Text(const char* text);
 PRIM32_API void  TextColored(Col col, const char* text);

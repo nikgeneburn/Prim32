@@ -251,13 +251,90 @@ typedef PDH_STATUS (WINAPI* PdhAddCounter_t)(PDH_HQUERY, LPCWSTR, DWORD_PTR, PDH
 typedef PDH_STATUS (WINAPI* PdhCollect_t)(PDH_HQUERY);
 typedef PDH_STATUS (WINAPI* PdhGetArrayW_t)(PDH_HCOUNTER, DWORD, LPDWORD, LPDWORD, PDH_FMT_COUNTERVALUE_ITEM_W*);
 static PDH_HQUERY     s_pdhQuery;
-static PDH_HCOUNTER   s_pdhGpu;
+static PDH_HCOUNTER   s_pdhGpuAll;   // GPU Engine(*) utilization
+static PDH_HCOUNTER   s_pdhGpuMem;   // GPU Process Memory(*) dedicated
 static PdhCollect_t   s_pdhCollect;
 static PdhGetArrayW_t s_pdhGetArray;
-static bool           s_pdhInit = false, s_pdhOk = false;
+static bool           s_pdhInit = false, s_pdhOk = false, s_pdhMemOk = false;
 static char           s_otherEngine[24] = "?";
 static char           s_sampleOtherEngine[24] = "?";
+static uint64_t       s_adapterLuid = 0;   // preferred GPU (from D3D device)
 const char* OtherEngineName() { return s_otherEngine; }
+void     SetAdapterLuid(uint64_t luid) { s_adapterLuid = luid; }
+uint64_t GetAdapterLuid() { return s_adapterLuid; }
+
+static const int MAX_GPU_TOP = 16;
+static const int MAX_GPU_AGG = 192;
+
+static GpuSystemStats s_gpuSys;
+static GpuProcess     s_gpuProcs[MAX_GPU_TOP];
+static int            s_gpuProcCount = 0;
+static GpuSystemStats s_sampleGpuSys;
+static GpuProcess     s_sampleGpuProcs[MAX_GPU_TOP];
+static int            s_sampleGpuProcCount = 0;
+
+const GpuSystemStats& GetGpuSystemStats() { return s_gpuSys; }
+int GetGpuProcesses(const GpuProcess** out) { *out = s_gpuProcs; return s_gpuProcCount; }
+
+static uint32_t ParsePid(const wchar_t* nm) {
+    const wchar_t* p = wcsstr(nm, L"pid_");
+    if (!p) return 0;
+    p += 4;
+    uint32_t id = 0;
+    while (*p >= L'0' && *p <= L'9') { id = id * 10 + (uint32_t)(*p - L'0'); p++; }
+    return id;
+}
+
+// PDH instance: ..._luid_0xHHHHHHHH_0xLLLLLLLL_phys_...
+static uint64_t ParseLuid(const wchar_t* nm) {
+    const wchar_t* p = wcsstr(nm, L"luid_");
+    if (!p) return 0;
+    p += 5;
+    unsigned hi = 0, lo = 0;
+    if (swscanf(p, L"0x%x_0x%x", &hi, &lo) != 2) return 0;
+    return ((uint64_t)hi << 32) | (uint64_t)lo;
+}
+
+static void ClassifyEngine(const wchar_t* nm, double v,
+                           float& e3d, float& ecp, float& ecm, float& evd, float& eot,
+                           float& otTop, char* otLabel, int otCap) {
+    const wchar_t* et = wcsstr(nm, L"engtype_");
+    if (et) et += 8;
+    if      (et && (!_wcsnicmp(et, L"3D", 2) || !_wcsnicmp(et, L"Graphics", 8))) e3d += (float)v;
+    else if (et && !_wcsnicmp(et, L"Copy", 4))                                  ecp += (float)v;
+    else if (et && !_wcsnicmp(et, L"Compute", 7))                               ecm += (float)v;
+    else if (et && (!_wcsnicmp(et, L"Video", 5) || !_wcsnicmp(et, L"VR", 2)))   evd += (float)v;
+    else {
+        eot += (float)v;
+        if ((float)v > otTop && otLabel && otCap > 1) {
+            otTop = (float)v;
+            const wchar_t* src = et ? et : nm;
+            int k = 0;
+            for (; k < otCap - 1 && src[k] && src[k] != L'_'; k++)
+                otLabel[k] = src[k] < 128 ? (char)src[k] : '?';
+            otLabel[k] = 0;
+        }
+    }
+}
+
+static void FillProcessNames(GpuProcess* procs, int n) {
+    for (int i = 0; i < n; i++) {
+        if (!procs[i].name[0])
+            snprintf(procs[i].name, sizeof(procs[i].name), "pid_%u", procs[i].pid);
+    }
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snap == INVALID_HANDLE_VALUE) return;
+    PROCESSENTRY32W pe; pe.dwSize = sizeof(pe);
+    if (Process32FirstW(snap, &pe)) do {
+        for (int i = 0; i < n; i++) {
+            if (procs[i].pid != pe.th32ProcessID) continue;
+            WideCharToMultiByte(CP_UTF8, 0, pe.szExeFile, -1,
+                                procs[i].name, (int)sizeof(procs[i].name), nullptr, nullptr);
+            procs[i].name[sizeof(procs[i].name) - 1] = 0;
+        }
+    } while (Process32NextW(snap, &pe));
+    CloseHandle(snap);
+}
 
 static void PdhInit() {
     s_pdhInit = true;
@@ -270,51 +347,195 @@ static void PdhInit() {
     s_pdhGetArray         = (PdhGetArrayW_t)(void*)GetProcAddress(m, "PdhGetFormattedCounterArrayW");
     if (!open || !(addEn || add) || !s_pdhCollect || !s_pdhGetArray) return;
     if (open(nullptr, 0, &s_pdhQuery) != ERROR_SUCCESS) return;
-    wchar_t path[128];
-    swprintf(path, 128, L"\\GPU Engine(pid_%u*)\\Utilization Percentage", GetCurrentProcessId());
     PdhAddCounter_t use = addEn ? addEn : add;
-    if (use(s_pdhQuery, path, 0, &s_pdhGpu) != ERROR_SUCCESS) return;
+    // System-wide engine counters: same source Task Manager uses for GPU %.
+    if (use(s_pdhQuery, L"\\GPU Engine(*)\\Utilization Percentage", 0, &s_pdhGpuAll) != ERROR_SUCCESS)
+        return;
+    s_pdhMemOk = use(s_pdhQuery, L"\\GPU Process Memory(*)\\Dedicated Usage", 0, &s_pdhGpuMem) == ERROR_SUCCESS;
     s_pdhCollect(s_pdhQuery);            // prime (rate counter needs 2 samples)
     s_pdhOk = true;
 }
 
+static PDH_FMT_COUNTERVALUE_ITEM_W* PdhFetchArray(PDH_HCOUNTER counter, DWORD* outCount) {
+    *outCount = 0;
+    DWORD bytes = 0, count = 0;
+    PDH_STATUS st = s_pdhGetArray(counter, PDH_FMT_DOUBLE, &bytes, &count, nullptr);
+    if (st != (PDH_STATUS)PDH_MORE_DATA || !bytes) return nullptr;
+    static DWORD cap = 0; static PDH_FMT_COUNTERVALUE_ITEM_W* items = nullptr;
+    if (bytes > cap) { free(items); items = (PDH_FMT_COUNTERVALUE_ITEM_W*)malloc(bytes); cap = bytes; }
+    if (!items) return nullptr;
+    if (s_pdhGetArray(counter, PDH_FMT_DOUBLE, &bytes, &count, items) != ERROR_SUCCESS) return nullptr;
+    *outCount = count;
+    return items;
+}
+
 static void PdhSample(ProcStats& ps) {
     ps.gpuValid = false;
+    s_sampleGpuSys = {};
+    s_sampleGpuProcCount = 0;
     if (!s_pdhInit) PdhInit();
     if (!s_pdhOk) return;
     if (s_pdhCollect(s_pdhQuery) != ERROR_SUCCESS) return;
-    DWORD bytes = 0, count = 0;
-    PDH_STATUS st = s_pdhGetArray(s_pdhGpu, PDH_FMT_DOUBLE, &bytes, &count, nullptr);
-    if (st != (PDH_STATUS)PDH_MORE_DATA || !bytes) return;
-    static DWORD cap = 0; static PDH_FMT_COUNTERVALUE_ITEM_W* items = nullptr;
-    if (bytes > cap) { free(items); items = (PDH_FMT_COUNTERVALUE_ITEM_W*)malloc(bytes); cap = bytes; }
+
+    DWORD count = 0;
+    PDH_FMT_COUNTERVALUE_ITEM_W* items = PdhFetchArray(s_pdhGpuAll, &count);
     if (!items) return;
-    if (s_pdhGetArray(s_pdhGpu, PDH_FMT_DOUBLE, &bytes, &count, items) != ERROR_SUCCESS) return;
-    float e3d = 0, ecp = 0, ecm = 0, evd = 0, eot = 0, otTop = 0;
+
+    // Hybrid GPUs (iGPU + dGPU) publish separate LUID rows. Summing them
+    // double-counts the same process (classic "Task Manager says 1%, we said 17%").
+    struct Agg {
+        uint32_t pid;
+        uint64_t luid;
+        float e3d, ecp, ecm, evd, eot;
+        double dedicatedMB;
+    };
+    static Agg agg[MAX_GPU_AGG];
+    int aggN = 0;
+    auto findAgg = [&](uint32_t pid, uint64_t luid) -> Agg* {
+        for (int i = 0; i < aggN; i++)
+            if (agg[i].pid == pid && agg[i].luid == luid) return &agg[i];
+        if (aggN >= MAX_GPU_AGG) return nullptr;
+        Agg& a = agg[aggN++];
+        memset(&a, 0, sizeof(a));
+        a.pid = pid; a.luid = luid;
+        return &a;
+    };
+    auto totalOf = [](const Agg& a) { return a.e3d + a.ecp + a.ecm + a.evd + a.eot; };
+
+    float otTop = 0;
+    const uint32_t selfPid = GetCurrentProcessId();
+
+    // Track which LUID has the most activity (fallback when device LUID unknown).
+    struct LuidTot { uint64_t luid; float total; };
+    LuidTot luidTot[32]; int luidN = 0;
+
     for (DWORD i = 0; i < count; i++) {
-        const wchar_t* nm = items[i].szName;
-        const wchar_t* et = wcsstr(nm, L"engtype_");
         double v = items[i].FmtValue.doubleValue;
         if (v <= 0) continue;
-        if (et) et += 8;
-        if      (et && (!_wcsnicmp(et, L"3D", 2) || !_wcsnicmp(et, L"Graphics", 8)))       e3d += (float)v;
-        else if (et && !_wcsnicmp(et, L"Copy", 4))                                         ecp += (float)v;
-        else if (et && !_wcsnicmp(et, L"Compute", 7))                                      ecm += (float)v;
-        else if (et && (!_wcsnicmp(et, L"Video", 5) || !_wcsnicmp(et, L"VR", 2)))          evd += (float)v;
-        else {
-            eot += (float)v;
-            if ((float)v > otTop) {   // remember the biggest unknown engine's label
-                otTop = (float)v;
-                const wchar_t* src = et ? et : nm;
-                int k = 0;
-                for (; k < 23 && src[k] && src[k] != L'_'; k++)
-                    s_sampleOtherEngine[k] = src[k] < 128 ? (char)src[k] : '?';
-                s_sampleOtherEngine[k] = 0;
+        const wchar_t* nm = items[i].szName;
+        uint32_t pid = ParsePid(nm);
+        if (!pid) continue;
+        uint64_t luid = ParseLuid(nm);
+
+        float e3d = 0, ecp = 0, ecm = 0, evd = 0, eot = 0;
+        ClassifyEngine(nm, v, e3d, ecp, ecm, evd, eot, otTop, s_sampleOtherEngine, 24);
+        if (Agg* a = findAgg(pid, luid)) {
+            a->e3d += e3d; a->ecp += ecp; a->ecm += ecm; a->evd += evd; a->eot += eot;
+        }
+        float add = e3d + ecp + ecm + evd + eot;
+        int li = -1;
+        for (int k = 0; k < luidN; k++) if (luidTot[k].luid == luid) { li = k; break; }
+        if (li < 0 && luidN < 32) { li = luidN++; luidTot[li] = { luid, 0 }; }
+        if (li >= 0) luidTot[li].total += add;
+    }
+
+    if (s_pdhMemOk) {
+        DWORD mcount = 0;
+        PDH_FMT_COUNTERVALUE_ITEM_W* mems = PdhFetchArray(s_pdhGpuMem, &mcount);
+        if (mems) {
+            for (DWORD i = 0; i < mcount; i++) {
+                double bytes = mems[i].FmtValue.doubleValue;
+                if (bytes <= 0) continue;
+                uint32_t pid = ParsePid(mems[i].szName);
+                uint64_t luid = ParseLuid(mems[i].szName);
+                if (!pid) continue;
+                if (Agg* a = findAgg(pid, luid))
+                    a->dedicatedMB += bytes / (1024.0 * 1024.0);
             }
         }
     }
-    ps.gpu3D = e3d; ps.gpuCopy = ecp; ps.gpuCompute = ecm;
-    ps.gpuVideo = evd; ps.gpuOther = eot;
+
+    // Prefer the D3D device adapter; else the busiest adapter on the machine.
+    uint64_t focusLuid = s_adapterLuid;
+    if (!focusLuid) {
+        float best = -1;
+        for (int k = 0; k < luidN; k++)
+            if (luidTot[k].total > best) { best = luidTot[k].total; focusLuid = luidTot[k].luid; }
+    }
+
+    // One row per pid on the focused adapter only.
+    static Agg byPid[MAX_GPU_AGG];
+    int pidN = 0;
+    auto findPid = [&](uint32_t pid) -> Agg* {
+        for (int i = 0; i < pidN; i++) if (byPid[i].pid == pid) return &byPid[i];
+        if (pidN >= MAX_GPU_AGG) return nullptr;
+        Agg& a = byPid[pidN++];
+        memset(&a, 0, sizeof(a));
+        a.pid = pid;
+        return &a;
+    };
+    for (int i = 0; i < aggN; i++) {
+        if (focusLuid && agg[i].luid != focusLuid) continue;
+        Agg* dst = findPid(agg[i].pid);
+        if (!dst) continue;
+        dst->e3d += agg[i].e3d; dst->ecp += agg[i].ecp; dst->ecm += agg[i].ecm;
+        dst->evd += agg[i].evd; dst->eot += agg[i].eot;
+        dst->dedicatedMB += agg[i].dedicatedMB;
+        dst->luid = agg[i].luid;
+    }
+
+    float sys3d = 0, sysCp = 0, sysCm = 0, sysVd = 0, sysOt = 0;
+    float self3d = 0, selfCp = 0, selfCm = 0, selfVd = 0, selfOt = 0;
+    for (int i = 0; i < pidN; i++) {
+        sys3d += byPid[i].e3d; sysCp += byPid[i].ecp; sysCm += byPid[i].ecm;
+        sysVd += byPid[i].evd; sysOt += byPid[i].eot;
+        if (byPid[i].pid == selfPid) {
+            self3d = byPid[i].e3d; selfCp = byPid[i].ecp; selfCm = byPid[i].ecm;
+            selfVd = byPid[i].evd; selfOt = byPid[i].eot;
+        }
+    }
+
+    for (int i = 0; i < pidN; i++) {
+        int best = i;
+        for (int j = i + 1; j < pidN; j++) {
+            float tb = totalOf(byPid[best]), tj = totalOf(byPid[j]);
+            if (tj > tb || (tj == tb && byPid[j].dedicatedMB > byPid[best].dedicatedMB))
+                best = j;
+        }
+        if (best != i) { Agg tmp = byPid[i]; byPid[i] = byPid[best]; byPid[best] = tmp; }
+    }
+
+    int topN = 0;
+    for (int i = 0; i < pidN && topN < MAX_GPU_TOP; i++) {
+        float tot = totalOf(byPid[i]);
+        if (tot <= 0.05f && byPid[i].dedicatedMB < 8.0) continue;
+        GpuProcess& p = s_sampleGpuProcs[topN++];
+        memset(&p, 0, sizeof(p));
+        p.pid = byPid[i].pid;
+        p.util3D = byPid[i].e3d; p.utilCopy = byPid[i].ecp; p.utilCompute = byPid[i].ecm;
+        p.utilVideo = byPid[i].evd; p.utilOther = byPid[i].eot;
+        p.utilTotal = tot;
+        p.dedicatedMB = byPid[i].dedicatedMB;
+        p.isSelf = (byPid[i].pid == selfPid);
+    }
+    bool selfListed = false;
+    for (int i = 0; i < topN; i++) if (s_sampleGpuProcs[i].isSelf) { selfListed = true; break; }
+    if (!selfListed) {
+        GpuProcess* slot = topN < MAX_GPU_TOP ? &s_sampleGpuProcs[topN++] : &s_sampleGpuProcs[MAX_GPU_TOP - 1];
+        memset(slot, 0, sizeof(*slot));
+        slot->pid = selfPid;
+        slot->util3D = self3d; slot->utilCopy = selfCp; slot->utilCompute = selfCm;
+        slot->utilVideo = selfVd; slot->utilOther = selfOt;
+        slot->utilTotal = self3d + selfCp + selfCm + selfVd + selfOt;
+        slot->isSelf = true;
+        for (int i = 0; i < pidN; i++)
+            if (byPid[i].pid == selfPid) { slot->dedicatedMB = byPid[i].dedicatedMB; break; }
+    }
+    FillProcessNames(s_sampleGpuProcs, topN);
+    s_sampleGpuProcCount = topN;
+
+    int active = 0;
+    for (int i = 0; i < pidN; i++) if (totalOf(byPid[i]) > 0.05f) active++;
+
+    s_sampleGpuSys.total3D = sys3d; s_sampleGpuSys.totalCopy = sysCp;
+    s_sampleGpuSys.totalCompute = sysCm; s_sampleGpuSys.totalVideo = sysVd;
+    s_sampleGpuSys.totalOther = sysOt;
+    s_sampleGpuSys.totalAll = sys3d + sysCp + sysCm + sysVd + sysOt;
+    s_sampleGpuSys.processCount = active;
+    s_sampleGpuSys.valid = true;
+
+    ps.gpu3D = self3d; ps.gpuCopy = selfCp; ps.gpuCompute = selfCm;
+    ps.gpuVideo = selfVd; ps.gpuOther = selfOt;
     ps.gpuValid = true;
 }
 
@@ -382,6 +603,9 @@ void SampleProcess() {
         s_ps.sharedMB = shared; s_ps.sharedBudgetMB = sharedBudget;
         s_ps.vramValid = vramValid;
         memcpy(s_otherEngine, s_sampleOtherEngine, sizeof(s_otherEngine));
+        s_gpuSys = s_sampleGpuSys;
+        s_gpuProcCount = s_sampleGpuProcCount;
+        memcpy(s_gpuProcs, s_sampleGpuProcs, sizeof(s_gpuProcs[0]) * s_gpuProcCount);
         InterlockedExchange(&s_sampleState, 0);
 
         float tSec = (float)((s_sampleResultQpc - s_qpc0) / s_qpf);
@@ -445,12 +669,33 @@ static GpuZone s_gpuZones[64]; static int s_gpuZoneCount = 0;
 static struct { const char* name; double sum; float mn, mx; float dAvg, dMin, dMax; } s_zoneAgg[64];
 static int s_zoneAggCount = 0, s_zoneAggN = 0;
 static char    s_adapter[128] = "unknown adapter";
+static float   s_gpuBusyMs = 0;
+static float   s_gpuBusyEma = 0;   // for load-regime change detection
 
 void SetGpuZones(const GpuZone* z, int n) {
     if (s_paused) return;
     if (n > 64) n = 64;
-    memcpy(s_gpuZones, z, n * sizeof(GpuZone));
+    if (n < 0 || !z) n = 0;              // zones switched off: clear, don't go stale
+    if (n) memcpy(s_gpuZones, z, n * sizeof(GpuZone));
     s_gpuZoneCount = n;
+
+    // Root-level zones only (depth 0): nested ranges are already inside "UI pass".
+    float busy = 0;
+    for (int i = 0; i < n; i++)
+        if (z[i].depth == 0) busy += z[i].ms;
+    s_gpuBusyMs = busy;
+
+    // Stress slider / scene changes leave stale avg/min/max for hundreds of frames.
+    // When load jumps, drop the window so the UI does not look "worse" for no reason.
+    if (s_gpuBusyEma > 0.05f && s_zoneAggN > 8) {
+        float ratio = busy / s_gpuBusyEma;
+        if (ratio > 2.5f || ratio < 0.4f) {
+            s_zoneAggCount = 0;
+            s_zoneAggN = 0;
+        }
+    }
+    s_gpuBusyEma = s_gpuBusyEma * 0.9f + busy * 0.1f;
+
     // exact-window stats per zone name
     for (int i = 0; i < n; i++) {
         int k = -1;
@@ -491,6 +736,13 @@ bool GetGpuZoneWindow(const char* name, ZoneStats* out) {
     return false;
 }
 int GetGpuZones(const GpuZone** out) { *out = s_gpuZones; return s_gpuZoneCount; }
+float GetGpuBusyMs() { return s_gpuBusyMs; }
+float GetGpuBusyPctOfFrame() {
+    float frame = s_avgMs > 0.1f ? s_avgMs : s_gpuBusyMs;
+    if (frame < 0.1f) return 0;
+    float pct = s_gpuBusyMs / frame * 100.0f;
+    return pct > 100.0f ? 100.0f : pct;
+}
 void SetVideoMemory(double v, double vb, double s, double sb) {
     s_ps.vramMB = v; s_ps.vramBudgetMB = vb; s_ps.sharedMB = s; s_ps.sharedBudgetMB = sb;
     s_ps.vramValid = true;
@@ -546,11 +798,28 @@ int Dump(char* buf, int cap, const char* extraInfo) {
              p.cpuTotalPct, p.cpuCorePct, p.cores, p.threads, p.handles);
     at = Put(buf, cap, at, "RAM  : working set %.1f MB (peak %.1f) | private %.1f MB | %.0f page faults/s\n",
              p.wsMB, p.wsPeakMB, p.privMB, p.pageFaultsPerSec);
+    at = Put(buf, cap, at, "GPU  : busy %.3f ms = %.1f%% of frame  (GPU timestamps; trust this)\n",
+             GetGpuBusyMs(), GetGpuBusyPctOfFrame());
     if (p.gpuValid)
-        at = Put(buf, cap, at, "GPU  : 3D %.1f%% | copy %.1f%% | compute %.1f%% | video %.1f%% | other(%s) %.1f%%  (per-process engine utilization)\n",
+        at = Put(buf, cap, at, "GPU  : PDH this proc 3D %.1f%% | copy %.1f%% | compute %.1f%% | video %.1f%% | other(%s) %.1f%%  (OS estimate)\n",
                  p.gpu3D, p.gpuCopy, p.gpuCompute, p.gpuVideo, s_otherEngine, p.gpuOther);
     else
-        at = Put(buf, cap, at, "GPU  : engine utilization unavailable (PDH)\n");
+        at = Put(buf, cap, at, "GPU  : PDH engine utilization unavailable\n");
+    if (s_gpuSys.valid)
+        at = Put(buf, cap, at, "GPU  : PDH system    3D %.1f%% | copy %.1f%% | compute %.1f%% | video %.1f%% | other %.1f%% | all %.1f%%  (%d procs on this adapter)\n",
+                 s_gpuSys.total3D, s_gpuSys.totalCopy, s_gpuSys.totalCompute, s_gpuSys.totalVideo,
+                 s_gpuSys.totalOther, s_gpuSys.totalAll, s_gpuSys.processCount);
+    if (s_gpuProcCount) {
+        at = Put(buf, cap, at, "GPU  : top processes on this adapter (PDH + dedicated VRAM)\n");
+        at = Put(buf, cap, at, "       %-28s %7s %7s %7s %7s %7s %7s %10s\n",
+                 "process", "total%", "3D%", "copy%", "comp%", "video%", "other%", "dedic MB");
+        for (int i = 0; i < s_gpuProcCount; i++) {
+            const GpuProcess& g = s_gpuProcs[i];
+            at = Put(buf, cap, at, "       %-28s %6.1f%% %6.1f%% %6.1f%% %6.1f%% %6.1f%% %6.1f%% %10.1f%s\n",
+                     g.name, g.utilTotal, g.util3D, g.utilCopy, g.utilCompute, g.utilVideo, g.utilOther,
+                     g.dedicatedMB, g.isSelf ? "  <- this process" : "");
+        }
+    }
     if (p.vramValid)
         at = Put(buf, cap, at, "VRAM : %.1f MB used / %.1f MB budget | shared %.1f / %.1f MB\n",
                  p.vramMB, p.vramBudgetMB, p.sharedMB, p.sharedBudgetMB);
@@ -613,16 +882,34 @@ bool CopyToClipboard(const char* extraInfo) {
     return ok;
 }
 
+bool DumpToFile(const char* path, const char* extraInfo, bool append) {
+    if (!path || !*path) return false;
+    static char buf[128 * 1024];
+    int len = Dump(buf, sizeof(buf), extraInfo);
+    if (len <= 0) return false;
+    FILE* f = fopen(path, append ? "ab" : "wb");
+    if (!f) return false;
+    size_t wrote = fwrite(buf, 1, (size_t)len, f);
+    fclose(f);
+    return wrote == (size_t)len;
+}
+
 // ================================================================= CSV log
 static bool  s_csv = false;
 static FILE* s_csvFile = nullptr;
 static double s_csvAcc = 0;
+static char  s_csvPath[260] = "prim32_profile.csv";
 
 void SetCsvLog(bool e) {
     s_csv = e;
     if (!e && s_csvFile) { fclose(s_csvFile); s_csvFile = nullptr; }
 }
 bool GetCsvLog() { return s_csv; }
+void SetCsvPath(const char* path) {
+    if (!path || !*path) return;
+    if (s_csvFile) { fclose(s_csvFile); s_csvFile = nullptr; }   // reopen at the new path
+    snprintf(s_csvPath, sizeof(s_csvPath), "%s", path);
+}
 
 static void CsvTick(float frameMs) {
     if (!s_csv) return;
@@ -630,17 +917,20 @@ static void CsvTick(float frameMs) {
     if (s_csvAcc < 1.0) return;
     s_csvAcc = 0;
     if (!s_csvFile) {
-        s_csvFile = fopen("prim32_profile.csv", "a");
+        s_csvFile = fopen(s_csvPath, "a");
         if (!s_csvFile) { s_csv = false; return; }
         fseek(s_csvFile, 0, SEEK_END);
         if (ftell(s_csvFile) == 0)
-            fprintf(s_csvFile, "time,fps,frame_ms,cpu_core_pct,ws_mb,private_mb,gpu3d_pct,gpu_copy_pct,vram_mb,threads,gpu_ui_ms\n");
+            fprintf(s_csvFile, "time,fps,frame_ms,cpu_core_pct,ws_mb,private_mb,gpu3d_pct,gpu_copy_pct,vram_mb,threads,gpu_ui_ms,sys_gpu_all_pct,sys_gpu_3d_pct,top_gpu_proc,top_gpu_pct\n");
     }
     SYSTEMTIME st; GetLocalTime(&st);
     float gpuUi = s_gpuZoneCount ? s_gpuZones[0].ms : 0;
-    fprintf(s_csvFile, "%02d:%02d:%02d,%.0f,%.3f,%.1f,%.1f,%.1f,%.1f,%.1f,%.1f,%u,%.3f\n",
+    const char* topName = s_gpuProcCount ? s_gpuProcs[0].name : "";
+    float topPct = s_gpuProcCount ? s_gpuProcs[0].utilTotal : 0;
+    fprintf(s_csvFile, "%02d:%02d:%02d,%.0f,%.3f,%.1f,%.1f,%.1f,%.1f,%.1f,%.1f,%u,%.3f,%.1f,%.1f,\"%s\",%.1f\n",
             st.wHour, st.wMinute, st.wSecond, s_fps, s_avgMs, s_ps.cpuCorePct,
-            s_ps.wsMB, s_ps.privMB, s_ps.gpu3D, s_ps.gpuCopy, s_ps.vramMB, s_ps.threads, gpuUi);
+            s_ps.wsMB, s_ps.privMB, s_ps.gpu3D, s_ps.gpuCopy, s_ps.vramMB, s_ps.threads, gpuUi,
+            s_gpuSys.totalAll, s_gpuSys.total3D, topName, topPct);
     fflush(s_csvFile);
 }
 

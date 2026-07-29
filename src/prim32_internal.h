@@ -29,6 +29,21 @@ uint32_t    Prim32Utf8Next(const char** s, const char* end);         // 0xFFFD o
 // valid until the next Prim32GetGlyph call (the pool may grow).
 Glyph*      Prim32GetGlyph(FontAtlas* fa, uint32_t cp);
 
+// Hot-path fetch. Printable ASCII (nearly all UI text, and it is prewarmed at
+// load) resolves to a bounds check plus one array load; everything else takes
+// the out-of-line hash / rasterize-on-miss path above.
+static inline Glyph* Prim32GlyphFast(FontAtlas* fa, uint32_t cp) {
+    if (cp - 32u < 95u) {
+        uint32_t idx = fa->asciiMap[cp - 32u];
+        if (idx) return fa->glyphs + idx;
+    }
+    return Prim32GetGlyph(fa, cp);
+}
+
+// Collapse the sorted kern table's printable-ASCII pairs into a dense 95x95
+// byte table so the text hot path never binary-searches (prim32.cpp).
+void        Prim32BuildAsciiKern(FontAtlas* fa);
+
 // Atlas + rasterizer lifecycle (prim32_resources.cpp)
 bool Prim32AtlasInit(FontAtlas* fa, float sizePx);                   // pool, maps, page 0, notdef
 bool Prim32FontInitGDI(FontAtlas* fa, const void* data, size_t size, // data==null -> system face

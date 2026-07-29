@@ -59,13 +59,14 @@ bool Prim32FontInitFT(FontAtlas* fa, const void* data, size_t size, float sizePx
     }
     fa->rasterA = face;
     fa->rasterB = copy;
+    // Whole-pixel metrics, same contract as the GDI path: the atlas maps 1:1
+    // onto screen pixels, so the pen must never land between them.
     FT_Pos asc = face->size->metrics.ascender;
     FT_Pos desc = -face->size->metrics.descender;
     FT_Pos height = face->size->metrics.height;
-    const float metricScale = 1.0f / (64.0f * fa->rasterScale);
-    fa->ascent = (float)asc * metricScale;
-    fa->descent = (float)desc * metricScale;
-    fa->lineHeight = (float)height * metricScale;
+    fa->ascent  = (float)((asc + 63) >> 6);            // ceil to whole pixels
+    fa->descent = (float)((desc + 63) >> 6);
+    fa->lineHeight = (float)((height + 63) >> 6);
     if (fa->lineHeight < fa->ascent + fa->descent)
         fa->lineHeight = fa->ascent + fa->descent;
     fa->size       = sizePx;
@@ -90,12 +91,14 @@ bool Prim32FontInitFT(FontAtlas* fa, const void* data, size_t size, float sizePx
                         if (!fa->kernKeys || !fa->kernVals) break;
                     }
                     fa->kernKeys[m] = (a << 16) | b;   // already in ascending order
-                    fa->kernVals[m] = (float)kv.x * metricScale;
+                    float kx = (float)kv.x * (1.0f / 64.0f);
+                    fa->kernVals[m] = (float)(int)(kx < 0 ? kx - 0.5f : kx + 0.5f);
                     m++;
                 }
             }
         }
         fa->kernCount = m;
+        Prim32BuildAsciiKern(fa);
     }
     if (!Prim32AtlasInit(fa, sizePx)) {
         Prim32RasterFreeFT(fa);
@@ -114,9 +117,9 @@ bool Prim32RasterGlyphFT(FontAtlas* fa, uint32_t cp, GlyphBitmap* out) {
     if (g->bitmap.pitch < 0) return false;
     out->w = (int)g->bitmap.width;
     out->h = (int)g->bitmap.rows;
-    out->bearingX = g->bitmap_left;
+    out->bearingX = g->bitmap_left;                    // already whole pixels
     out->bearingY = g->bitmap_top;
-    out->advance = (float)g->advance.x / 64.0f;
+    out->advance = (float)((g->advance.x + 32) >> 6);  // round to the pixel grid
     out->pixels = g->bitmap.buffer;
     out->pitch = g->bitmap.pitch;
     return true;

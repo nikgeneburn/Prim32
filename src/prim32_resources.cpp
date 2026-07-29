@@ -208,6 +208,29 @@ static uint8_t* Scratch(uint8_t** buf, size_t* cap, size_t need) {
 }
 
 // ---- GDI rasterizer: full BMP coverage (CJK, Cyrillic, PUA icons, ...)
+//
+// Glyphs rasterize at their FINAL pixel size. GDI grid-fits (hints) the outline
+// to the device grid, so stems land on whole pixels and every metric it hands
+// back is an exact integer. An earlier version rendered at 2x and box-filtered
+// down; that threw away the hinting (stems ended up straddling pixel edges) and
+// produced half-pixel bearings and advances, which the linear sampler then
+// smeared across two texel columns. Native size + integer metrics is what makes
+// the atlas map 1:1 onto screen pixels.
+
+// GGO_GRAY8_BITMAP returns 65 coverage levels (0..64) -> expand to 0..255.
+static const uint8_t* Gray65Lut() {
+    static uint8_t lut[256];
+    static bool ready = false;
+    if (!ready) {
+        for (int i = 0; i < 256; i++) {
+            int v = i > 64 ? 64 : i;
+            lut[i] = (uint8_t)((v * 255 + 32) / 64);
+        }
+        ready = true;
+    }
+    return lut;
+}
+
 bool Prim32RasterGlyphGDI(FontAtlas* fa, uint32_t cp, GlyphBitmap* out) {
     if (cp > 0xFFFF) return false;                     // GDI path is BMP-only (FreeType covers the rest)
     HDC dc = (HDC)fa->rasterA;
@@ -216,38 +239,26 @@ bool Prim32RasterGlyphGDI(FontAtlas* fa, uint32_t cp, GlyphBitmap* out) {
     GLYPHMETRICS gm = {};
     DWORD sz = GetGlyphOutlineW(dc, (UINT)cp, GGO_GRAY8_BITMAP, &gm, 0, nullptr, &mat);
     if (sz == GDI_ERROR) return false;
-    int w = (int)gm.gmBlackBoxX, h = (int)gm.gmBlackBoxY;
-    int scale = fa->rasterScale > 0 ? fa->rasterScale : 1;
-    out->advance  = (float)gm.gmCellIncX / scale;
-    out->bearingX = gm.gmptGlyphOrigin.x / scale;
-    out->bearingY = gm.gmptGlyphOrigin.y / scale;
+    const int w = (int)gm.gmBlackBoxX, h = (int)gm.gmBlackBoxY;
+    out->advance  = (float)gm.gmCellIncX;              // already whole pixels
+    out->bearingX = gm.gmptGlyphOrigin.x;
+    out->bearingY = gm.gmptGlyphOrigin.y;
     out->w = 0; out->h = 0; out->pixels = nullptr; out->pitch = 0;
     if (!sz || w <= 0 || h <= 0) return true;          // advance-only (space etc.)
     uint8_t* raw = Scratch(&s_ggoBuf, &s_ggoCap, sz);
     if (!raw) return false;
     GLYPHMETRICS gm2;
     if (GetGlyphOutlineW(dc, (UINT)cp, GGO_GRAY8_BITMAP, &gm2, sz, raw, &mat) == GDI_ERROR) return false;
-    int pitch = (w + 3) & ~3;                          // GGO rows are DWORD aligned
-    int dw = (w + scale - 1) / scale, dh = (h + scale - 1) / scale;
-    uint8_t* a8 = Scratch(&s_a8Buf, &s_a8Cap, (size_t)dw * dh);
+    const int pitch = (w + 3) & ~3;                    // GGO rows are DWORD aligned
+    uint8_t* a8 = Scratch(&s_a8Buf, &s_a8Cap, (size_t)w * h);
     if (!a8) return false;
-    // Rasterize at 2x then box-filter to the requested size. Direct 9-15 px
-    // GDI bitmaps visibly stair-step; the filtered coverage preserves the
-    // existing logical metrics while giving the atlas a smooth edge ramp.
-    for (int r = 0; r < dh; r++)
-        for (int x = 0; x < dw; x++) {
-            int y0 = r * scale, y1 = y0 + scale; if (y1 > h) y1 = h;
-            int x0 = x * scale, x1 = x0 + scale; if (x1 > w) x1 = w;
-            uint32_t sum = 0, count = 0;
-            for (int sy = y0; sy < y1; sy++)
-                for (int sx = x0; sx < x1; sx++) {
-                    sum += raw[(size_t)sy * pitch + sx] * 255u / 64u;
-                    count++;
-                }
-            uint32_t v = count ? (sum + count / 2) / count : 0;
-            a8[(size_t)r * dw + x] = v > 255 ? 255 : (uint8_t)v;
-        }
-    out->w = dw; out->h = dh; out->pixels = a8; out->pitch = dw;
+    const uint8_t* lut = Gray65Lut();
+    for (int r = 0; r < h; r++) {
+        const uint8_t* src = raw + (size_t)r * pitch;
+        uint8_t*       dst = a8 + (size_t)r * w;
+        for (int x = 0; x < w; x++) dst[x] = lut[src[x]];
+    }
+    out->w = w; out->h = h; out->pixels = a8; out->pitch = w;
     return true;
 }
 
@@ -257,17 +268,18 @@ static void RasterKernGDI(FontAtlas* fa) {
     DWORD n = GetKerningPairsW(dc, 0, nullptr);
     if (!n || n == GDI_ERROR) return;
     KERNINGPAIR* kp = (KERNINGPAIR*)malloc(n * sizeof(KERNINGPAIR));
+    if (!kp) return;
     n = GetKerningPairsW(dc, n, kp);
     if (n && n != GDI_ERROR) {
         fa->kernKeys = (uint32_t*)malloc(n * 4);
         fa->kernVals = (float*)malloc(n * 4);
         uint32_t m = 0;
-        for (DWORD k = 0; k < n; k++)
-            if (kp[k].iKernAmount) {
-                fa->kernKeys[m] = ((uint32_t)kp[k].wFirst << 16) | kp[k].wSecond;
-                int scale = fa->rasterScale > 0 ? fa->rasterScale : 1;
-                fa->kernVals[m] = (float)kp[k].iKernAmount / scale; m++;
-            }
+        if (fa->kernKeys && fa->kernVals)
+            for (DWORD k = 0; k < n; k++)
+                if (kp[k].iKernAmount) {               // whole pixels at native size
+                    fa->kernKeys[m] = ((uint32_t)kp[k].wFirst << 16) | kp[k].wSecond;
+                    fa->kernVals[m] = (float)kp[k].iKernAmount; m++;
+                }
         fa->kernCount = m;
         for (uint32_t a = 1; a < m; a++) {             // insertion sort (nearly sorted)
             uint32_t key = fa->kernKeys[a]; float val = fa->kernVals[a]; uint32_t b = a;
@@ -392,7 +404,7 @@ bool Prim32FontInitGDI(FontAtlas* fa, const void* data, size_t size,
                        const wchar_t* face, float sizePx, int weight, bool kerning) {
     memset(fa, 0, sizeof(*fa));
     fa->rasterKind = 0;
-    fa->rasterScale = 2;
+    fa->rasterScale = 1;                               // native size: GDI hints to THIS grid
     if (data) {                                        // memory font: GDI copies the bytes
         DWORD installed = 0;
         HANDLE mem = AddFontMemResourceEx((PVOID)data, (DWORD)size, nullptr, &installed);
@@ -400,7 +412,7 @@ bool Prim32FontInitGDI(FontAtlas* fa, const void* data, size_t size,
         fa->rasterC = mem;                             // kept until FreeFontAtlas (lazy raster!)
     }
     HDC dc = CreateCompatibleDC(nullptr);
-    HFONT font = CreateFontW(-(int)(sizePx * fa->rasterScale + 0.5f), 0, 0, 0, weight, 0, 0, 0,
+    HFONT font = CreateFontW(-(int)(sizePx + 0.5f), 0, 0, 0, weight, 0, 0, 0,
                              DEFAULT_CHARSET, OUT_TT_PRECIS, CLIP_DEFAULT_PRECIS,
                              ANTIALIASED_QUALITY, DEFAULT_PITCH, face);
     if (!dc || !font) {
@@ -411,12 +423,12 @@ bool Prim32FontInitGDI(FontAtlas* fa, const void* data, size_t size,
     }
     SelectObject(dc, font);
     fa->rasterA = dc; fa->rasterB = font;
-    TEXTMETRICW tm; GetTextMetricsW(dc, &tm);
-    fa->ascent = (float)tm.tmAscent / fa->rasterScale;
-    fa->descent = (float)tm.tmDescent / fa->rasterScale;
-    fa->lineHeight = (float)(tm.tmHeight + tm.tmExternalLeading) / fa->rasterScale;
+    TEXTMETRICW tm; GetTextMetricsW(dc, &tm);          // integers at native size
+    fa->ascent = (float)tm.tmAscent;
+    fa->descent = (float)tm.tmDescent;
+    fa->lineHeight = (float)(tm.tmHeight + tm.tmExternalLeading);
     fa->size = sizePx;
-    if (kerning) RasterKernGDI(fa);
+    if (kerning) { RasterKernGDI(fa); Prim32BuildAsciiKern(fa); }
     if (!Prim32AtlasInit(fa, sizePx)) {
         Prim32FreeFontAtlas(fa);
         return false;
@@ -436,7 +448,7 @@ void Prim32FreeFontAtlas(FontAtlas* fa) {
 #endif
     free(fa->glyphs); free(fa->cpKeys); free(fa->cpVals);
     free(fa->pagePixels);
-    free(fa->kernKeys); free(fa->kernVals);
+    free(fa->kernKeys); free(fa->kernVals); free(fa->kernAscii);
     memset(fa, 0, sizeof(*fa));
 }
 
