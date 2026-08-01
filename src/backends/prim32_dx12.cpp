@@ -58,11 +58,6 @@ SamplerState SLin    : register(s0);
 #define T_IMAGE     7
 #define T_SHADOW    8
 
-// Coverage AA blended into a non-linear render target renders light-on-dark
-// text noticeably thinner than the outline actually is. Lift partial coverage
-// to compensate. 1.0 = off; lower = heavier text.
-#define GLYPH_GAMMA 0.80
-
 struct V2P {
     float4 pos  : SV_Position;
     float2 uv   : TEXCOORD0;
@@ -97,7 +92,14 @@ V2P VSMain(uint vid : SV_VertexID, uint pi : SV_InstanceID) {
         float pad = pb * 0.5 + 1.5;
         r = float4(min(rect.xy, rect.zw) - pad, max(rect.xy, rect.zw) + pad);
     } else if (type == T_SHADOW) {
-        r += float4(-pb, -pb, pb, pb) * 2.0;
+        // Inflate by exactly as far as the falloff can still be seen. The PS
+        // uses exp2(-2.885*q*q) with q = max(d,0)/s, which drops under the
+        // 0.0035 discard threshold at q = 1.68 even at full alpha, so 2.0 was
+        // rasterizing a ring of guaranteed-discarded pixels. Clamp s the same
+        // way the PS does: with pb < 0.5 the old form inflated by less than the
+        // falloff the PS then drew, clipping small-softness shadows.
+        float s = max(pb, 0.5);
+        r += float4(-s, -s, s, s) * 1.70;
     }
 
     // vertex-shader clipping: clamp the quad, zero scissor changes ever
@@ -140,11 +142,13 @@ float4 PSMain(V2P i) : SV_Target {
     if (type == T_RECT) {
         // solid: fastest possible path
     } else if (type == T_GLYPH) {
+        // The coverage gamma is baked into the atlas at rasterization time
+        // (PRIM32_GLYPH_GAMMA), so this is a plain fetch -- it used to be a
+        // pow() on every text pixel of every frame for a curve that only ever
+        // depended on the glyph bitmap.
         // Built-in atlas is almost always slot 0; avoid NonUniform on the hot path.
-        float cov;
-        if (i.meta.y == 0) cov = Tex[0].Sample(SLin, i.uv).r;
-        else cov = Tex[NonUniformResourceIndex(i.meta.y)].Sample(SLin, i.uv).r;
-        a = pow(max(cov, 1e-5), GLYPH_GAMMA);
+        if (i.meta.y == 0) a = Tex[0].Sample(SLin, i.uv).r;
+        else a = Tex[NonUniformResourceIndex(i.meta.y)].Sample(SLin, i.uv).r;
     } else if (type == T_IMAGE) {
         if (i.meta.y == 0) col *= Tex[0].Sample(SLin, i.uv);
         else col *= Tex[NonUniformResourceIndex(i.meta.y)].Sample(SLin, i.uv);
@@ -177,7 +181,11 @@ float4 PSMain(V2P i) : SV_Target {
         }
     }
     float4 o = float4(col.rgb, col.a * a);
-    if (o.a < 0.0035) discard;            // skip blend for fully transparent pixels
+    // Measured neutral on Ampere (identical UI pass with and without, in fill-
+    // bound and primitive-bound modes alike) -- the ROP blends a near-zero alpha
+    // as fast as it kills the pixel. Kept for tile-based GPUs, where skipping
+    // the framebuffer traffic is not free.
+    if (o.a < 0.0035) discard;
     return o;
 }
 )HLSL";

@@ -2,8 +2,10 @@
 // Prim32 benchmark & demo
 //   - flip-model swapchain with tearing (true uncapped FPS)
 //   - stress modes: solid rects / rounded / circles / glyphs / widget clusters
-//     from 1k to 2,000,000 primitives, fully re-submitted every frame
+//     from 1k to 2,000,000 primitives, plus 50 full-resolution moving images
+//     and a real-text mode (short strings through the public text API)
 //   - live stats: FPS, frame ms, CPU build ms, GPU ms, MB/s streamed
+//   F9 = screenshot (swapchain readback)  F10 = profile dump
 //   F11 = borderless fullscreen
 // ============================================================================
 #define WIN32_LEAN_AND_MEAN
@@ -133,8 +135,88 @@ static bool InitD3D() {
     return true;
 }
 
+// ------------------------------------------------------------------ screenshot
+// Captures the swapchain back buffer, not the screen. The pixels are exactly
+// what this renderer produced: no compositor in the way, no window focus to
+// win, and no other application can end up in the frame. Works while the
+// window is behind others or minimized, which is what makes it safe to run
+// unattended from a script.
+static char   s_shotPath[260] = "";
+static float  s_shotAfter = -1.0f;      // < 0 = no timed capture
+static bool   s_shotPending = false;    // F9 requests one for the next frame
+static bool   s_shotDone = false;
+static ID3D12Resource* s_shotBuf;
+static D3D12_PLACED_SUBRESOURCE_FOOTPRINT s_shotFp;
+static UINT   s_shotRows;
+static UINT64 s_shotRowBytes, s_shotTotal;
+static int    s_shotW, s_shotH;
+
+static bool EnsureShotBuffer() {
+    if (s_shotBuf && s_shotW == g_width && s_shotH == g_height) return true;
+    SafeRelease(s_shotBuf);
+    s_shotW = g_width; s_shotH = g_height;
+    D3D12_RESOURCE_DESC td = g_back[0]->GetDesc();
+    g_device->GetCopyableFootprints(&td, 0, 1, 0, &s_shotFp, &s_shotRows,
+                                    &s_shotRowBytes, &s_shotTotal);
+    D3D12_HEAP_PROPERTIES hp = {}; hp.Type = D3D12_HEAP_TYPE_READBACK;
+    D3D12_RESOURCE_DESC rd = {};
+    rd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+    rd.Width = s_shotTotal; rd.Height = 1; rd.DepthOrArraySize = 1; rd.MipLevels = 1;
+    rd.SampleDesc.Count = 1; rd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    return SUCCEEDED(g_device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd,
+        D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&s_shotBuf)));
+}
+
+static bool ShouldCaptureNow(float time) {
+    if (s_shotPending) return true;
+    return s_shotPath[0] && !s_shotDone && s_shotAfter >= 0.0f && time >= s_shotAfter;
+}
+
+// 24-bit BMP: no encoder dependency, and every image tool reads it.
+static bool WriteShotBmp(const char* path) {
+    if (!s_shotBuf) return false;
+    uint8_t* src = nullptr;
+    D3D12_RANGE readAll = { 0, (SIZE_T)s_shotTotal };
+    if (FAILED(s_shotBuf->Map(0, &readAll, (void**)&src))) return false;
+    FILE* f = fopen(path, "wb");
+    if (!f) { D3D12_RANGE none = { 0, 0 }; s_shotBuf->Unmap(0, &none); return false; }
+
+    const int w = s_shotW, h = s_shotH;
+    const int rowRaw = w * 3;
+    const int pad = (4 - (rowRaw & 3)) & 3;
+    const int rowSz = rowRaw + pad;
+    const uint32_t dataSz = (uint32_t)rowSz * h;
+    const uint32_t fileSz = 54 + dataSz;
+    uint8_t hdr[54] = {};
+    hdr[0] = 'B'; hdr[1] = 'M';
+    memcpy(hdr + 2, &fileSz, 4);
+    uint32_t off = 54; memcpy(hdr + 10, &off, 4);
+    uint32_t hs = 40;  memcpy(hdr + 14, &hs, 4);
+    int32_t wi = w, hi = h; memcpy(hdr + 18, &wi, 4); memcpy(hdr + 22, &hi, 4);
+    uint16_t planes = 1, bpp = 24;
+    memcpy(hdr + 26, &planes, 2); memcpy(hdr + 28, &bpp, 2);
+    memcpy(hdr + 34, &dataSz, 4);
+    fwrite(hdr, 1, 54, f);
+
+    uint8_t* row = (uint8_t*)calloc(1, (size_t)rowSz);
+    for (int y = h - 1; y >= 0; y--) {          // BMP rows run bottom-up
+        const uint8_t* s = src + s_shotFp.Offset + (size_t)y * s_shotFp.Footprint.RowPitch;
+        for (int x = 0; x < w; x++) {           // R8G8B8A8 -> BGR
+            row[x * 3 + 0] = s[x * 4 + 2];
+            row[x * 3 + 1] = s[x * 4 + 1];
+            row[x * 3 + 2] = s[x * 4 + 0];
+        }
+        fwrite(row, 1, (size_t)rowSz, f);
+    }
+    free(row);
+    fclose(f);
+    D3D12_RANGE none = { 0, 0 };
+    s_shotBuf->Unmap(0, &none);                 // CPU wrote nothing back
+    return true;
+}
+
 // ------------------------------------------------------------------ stress UI
-static int   s_mode = 1;            // 0 rects 1 rounded 2 circles 3 glyphs 4 clusters 5 overdraw 6 shadows
+static int   s_mode = 1;            // 0 rects 1 rounded 2 circles 3 glyphs 4 clusters 5 overdraw 6 shadows 7 images 8 text
 static int   s_countExp = 60;       // slider 0..100 -> 1k..2M log scale
 static bool  s_animate = true;
 static bool  s_bigQuads = false;
@@ -144,6 +226,57 @@ static bool  s_profiler = true;
 static bool  s_childDemo = false;
 // Per-frame timestamp queries + resolve. Only useful while the profiler is up.
 static bool  s_gpuZones = true;
+
+// ---- full-resolution image stress -----------------------------------------
+static const int kImageStressCount = 50;
+static ImageHandle s_imageStress[kImageStressCount];
+static int   s_imageLoadedCount = 0;
+static bool  s_imageLoadAttempted = false;
+static Vec2  s_imageNaturalSize = {};
+static float s_imageLoadMs = 0.0f;
+static float s_targetFps = 0.0f;     // 0 = uncapped (the image stress default)
+static bool  s_imageTestOnly = false;
+static char  s_imagePath[1024] =
+    "C:\\Program Files (x86)\\Steam\\steamapps\\common\\Rust\\Bundles\\items\\clone.hemp.png";
+static char  s_imageLoadError[256] = {};
+
+// ---- text stress -----------------------------------------------------------
+// Mode 3 (glyph storm) measures raw glyph throughput: one ~200-character row
+// string, re-drawn. That is the best case the text path ever sees. This mode
+// measures what a UI actually does -- thousands of SHORT independent strings --
+// so the per-call cost (font resolve, pen setup, the loop never reaching steady
+// state) is paid at UI frequency instead of being amortized over a long line.
+static bool  s_textWrapped = false;   // route through DrawTextOpt: measure + word wrap + clip
+static bool  s_textAltFont = false;   // runtime-loaded font: its own atlas page => its own texture slot
+static FontHandle s_textFont;
+static bool  s_textFontTried = false;
+static char  s_textFontError[128] = {};
+
+// Plausible UI/console content: mixed case, digits and punctuation, so the
+// kerning table and the non-ASCII-free parts of the walk are actually hit.
+static const char* const kTextLines[] = {
+    "prim32::Context   32 B/prim   ring 64 MB   slot 2/3",
+    "[12:04:19.331] swapchain resized to 1680x945 (flip-discard)",
+    "src/backends/prim32_dx12.cpp:735  FlushTextureUpdates(cmd)",
+    "glyph atlas page 0   512x512 R8   penX=214 penY=196 shelf=17",
+    "DrawInstanced(4, 95635, 0, 0)   1 range   0.243 ms GPU",
+    "warning: prim buffer 91.4% full -- raise maxPrims",
+    "kerning: 1284 pairs, 95x95 ASCII table, 0 binary searches",
+    "Segoe UI 17px   ascent 16   descent 5   lineHeight 22",
+    "D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE <- COPY_DEST",
+    "cache \"stress cache\" v7 baked: 95,635 prims -> 2.92 MB VRAM",
+    "PollWin32Input: mouse (1204, 617) wheel 0.0 dt 0.412 ms",
+    "EndFrame: 6 ranges, z-sorted, 98,798 prims total",
+    "font mem: OK (consola.ttf bytes, 15px) rasterizer=GDI",
+    "[12:04:19.774] image \"clone.hemp.png\" 512x512 -> slot 12",
+    "assert(sizeof(Prim) == 32) passed at prim32.h:72",
+    "budget governor off | cpu 1.00% | gpu 1.00% | period 0.00 ms",
+    "NonUniformResourceIndex(meta.y) -- atlas page != slot 0",
+    "vram 81.1 / 11347.0 MB | shared 219.8 / 15157.0 MB",
+    "hot: DrawTextAtlas 8.83 ms (97.2% of frame) @ 1,668,293 glyphs",
+    "F10 dump | F11 fullscreen | ESC quit",
+};
+static const int kTextLineCount = (int)(sizeof(kTextLines) / sizeof(kTextLines[0]));
 
 // ---- profile logging -------------------------------------------------------
 // F10 writes a dump at any time. For scripted / A-B runs the command line can
@@ -199,6 +332,8 @@ static const char* BottleneckVerdict() {
     float wait  = CpuScopeAvg("WaitFrameFence");
     float pres  = CpuScopeAvg("Present");
     if (s_budget)               return "budget governor (sleeping by design)";
+    if (s_targetFps > 0.0f && s_lastSleepMs > 0.01f)
+                                return "target FPS cap (sleeping by design)";
     if (s_vsync)                return "vsync (waiting for vblank by design)";
     if (gpu > 0.6f * frame)     return "GPU raster/fill -- caching can't help; fewer/smaller prims or lower res";
     if (build > 0.5f * frame)   return "CPU emit/build -- caching and SIMD emit help here";
@@ -277,6 +412,48 @@ static void GovernorSleep() {
     }
 }
 
+// Deadline-based cap for reproducible frame-rate tests. The high-resolution
+// waitable timer avoids the coarse 15.6 ms behavior of plain Sleep on Windows.
+// This is a ceiling, not a claim: if rendering takes longer than the requested
+// period, the live FPS counter reports the lower rate and no sleep is added.
+static void TargetFpsSleep() {
+    static HANDLE timer = nullptr;
+    static LARGE_INTEGER qpf = {};
+    static uint64_t nextDue = 0;
+    static float previousTarget = -1.0f;
+    if (s_targetFps <= 0.0f) { nextDue = 0; s_lastSleepMs = 0.0f; return; }
+    if (!qpf.QuadPart) QueryPerformanceFrequency(&qpf);
+    if (!timer) {
+        timer = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                                       TIMER_ALL_ACCESS);
+        if (!timer) timer = CreateWaitableTimerExW(nullptr, nullptr, 0, TIMER_ALL_ACCESS);
+    }
+
+    LARGE_INTEGER now;
+    QueryPerformanceCounter(&now);
+    const uint64_t period = (uint64_t)((double)qpf.QuadPart / s_targetFps);
+    if (previousTarget != s_targetFps || !nextDue ||
+        (uint64_t)now.QuadPart > nextDue + period * 2) {
+        previousTarget = s_targetFps;
+        nextDue = (uint64_t)now.QuadPart + period;
+    } else {
+        nextDue += period;
+    }
+
+    if ((uint64_t)now.QuadPart >= nextDue) { s_lastSleepMs = 0.0f; return; }
+    const double remainMs = (double)(nextDue - (uint64_t)now.QuadPart) *
+                            1000.0 / (double)qpf.QuadPart;
+    s_lastSleepMs = (float)remainMs;
+    if (timer) {
+        LARGE_INTEGER due;
+        due.QuadPart = -(LONGLONG)(remainMs * 10000.0);
+        SetWaitableTimer(timer, &due, 0, nullptr, nullptr, FALSE);
+        WaitForSingleObject(timer, (DWORD)(remainMs + 32.0));
+    } else {
+        Sleep((DWORD)remainMs);
+    }
+}
+
 static uint32_t StressCount() {
     // log scale: 1'000 .. 2'000'000
     float t = s_countExp / 100.0f;
@@ -289,6 +466,116 @@ static inline uint32_t Hash32(uint32_t x) {
 }
 
 static bool s_cacheStress = false;
+
+static void LoadImageStress() {
+    if (s_imageLoadAttempted) return;
+    s_imageLoadAttempted = true;
+    LARGE_INTEGER qpf, begin, end;
+    QueryPerformanceFrequency(&qpf);
+    QueryPerformanceCounter(&begin);
+    for (int i = 0; i < kImageStressCount; i++) {
+        ImageHandle image = LoadImageFromFile(s_imagePath);
+        if (!IsValid(image)) {
+            snprintf(s_imageLoadError, sizeof(s_imageLoadError),
+                     "copy %d: %s", i + 1, GetLastResourceError());
+            break;
+        }
+        s_imageStress[s_imageLoadedCount++] = image;
+    }
+    QueryPerformanceCounter(&end);
+    s_imageLoadMs = (float)((end.QuadPart - begin.QuadPart) * 1000.0 /
+                            (double)qpf.QuadPart);
+    if (s_imageLoadedCount > 0)
+        s_imageNaturalSize = GetImageSize(s_imageStress[0]);
+}
+
+static void BuildImageStress(Context* c, float time) {
+    P32PROF_SCOPE("emit 50 images");
+    LoadImageStress();
+    if (!s_imageLoadedCount) return;
+
+    // Keep every image independently visible at once. The 512x512 sources
+    // remain resident at full quality; only their destination rectangles are
+    // small. One sprite per horizontal lane prevents overlap or hiding.
+    const float cellH = (float)g_height / kImageStressCount;
+    float drawSize = cellH * 0.76f;
+    if (drawSize > 28.0f) drawSize = 28.0f;
+    if (drawSize < 6.0f) drawSize = 6.0f;
+    const float travel = (float)g_width - drawSize;
+    const float t = s_animate ? time : 0.0f;
+    DrawList draw = { c };
+    for (int i = 0; i < s_imageLoadedCount; i++) {
+        const float phase = i * 0.731f;
+        const float speed = 1100.0f + (i % 13) * 97.0f; // pixels per second
+        const float start = (i * 0.61803398875f - floorf(i * 0.61803398875f)) * travel;
+        const float x = travel > 0.0f ? fmodf(start + t * speed, travel) : 0.0f;
+        const float y = i * cellH + (cellH - drawSize) * 0.5f;
+        const uint8_t r = (uint8_t)(160.0f + 95.0f * sinf(t * 1.13f + phase));
+        const uint8_t g = (uint8_t)(160.0f + 95.0f * sinf(t * 1.31f + phase + 2.094f));
+        const uint8_t b = (uint8_t)(160.0f + 95.0f * sinf(t * 1.47f + phase + 4.189f));
+        draw.Image(s_imageStress[i], prim32::Rect{ x, y, drawSize, drawSize }, COL32(r, g, b, 210));
+    }
+}
+
+// Columns of short strings, scrolling, redrawn until the requested glyph count
+// is reached. The count slider means the same thing as in every other mode:
+// primitives emitted, so mode 8 sits directly next to modes 0-6 in a dump.
+static void BuildTextStress(Context* c, float time) {
+    P32PROF_SCOPE("emit text");
+    const uint32_t n = StressCount();
+    const float W = (float)g_width, H = (float)g_height;
+
+    FontHandle font = InvalidFontHandle;
+    if (s_textAltFont) {
+        if (!s_textFontTried) {                      // load once, never in the hot path
+            s_textFontTried = true;
+            s_textFont = LoadFontFromFile("C:\\Windows\\Fonts\\consola.ttf", 16.0f);
+            if (!IsValid(s_textFont))
+                snprintf(s_textFontError, sizeof(s_textFontError), "%s", GetLastResourceError());
+        }
+        if (IsValid(s_textFont)) font = s_textFont;
+    }
+
+    float lh = GetFontLineHeight(font);
+    if (lh < 1.0f) lh = 1.0f;
+    const float colW = 480.0f;
+    int cols = (int)(W / colW); if (cols < 1) cols = 1;
+    const float colStep = W / cols;
+    int rowsPerCol = (int)(H / lh) + 2;
+    const float scroll = s_animate ? fmodf(time * 40.0f, lh) : 0.0f;
+
+    const uint32_t start = c->primCount;
+    DrawList draw = { c };
+    int idx = 0;
+    // One pass fills the screen once; passes repeat (with a per-pass shift, so
+    // the cache-friendly identical-string case is not the only thing measured)
+    // until the glyph budget is spent -- same overdraw shape as the glyph storm.
+    for (int pass = 0; pass < 8192; pass++) {
+        const float jitter = (float)(pass & 7);
+        for (int col = 0; col < cols; col++) {
+            const float x = col * colStep + 8.0f + jitter;
+            for (int row = 0; row < rowsPerCol; row++) {
+                const char* line = kTextLines[idx % kTextLineCount];
+                idx++;
+                const float y = row * lh - scroll;
+                uint32_t h = Hash32((uint32_t)idx * 2654435761u);
+                Col tc = COL32(150 + (h & 63), 165 + ((h >> 7) & 55), 195 + ((h >> 14) & 60), 255);
+                if (s_textWrapped) {
+                    // measure + greedy word wrap + clip: the layout path, which
+                    // walks the string twice more than a plain draw does
+                    TextOptions to;
+                    to.color = tc; to.wrapWidth = colW - 24.0f; to.clip = true;
+                    draw.Text(font, line, prim32::Rect{ x, y, colW - 16.0f, lh }, to);
+                } else if (IsValid(font)) {
+                    DrawText(c, font, x, y, tc, line);
+                } else {
+                    DrawText(c, x, y, tc, line);
+                }
+                if (c->primCount - start >= n) return;
+            }
+        }
+    }
+}
 
 // SIMD grid emitter (modes 0/1/2). Works identically when redirected into a
 // cached layer by BeginCache().
@@ -344,6 +631,14 @@ static void EmitGrid(Context* c, uint32_t n, float W, float H,
 }
 
 static void BuildStress(Context* c, float time) {
+    if (s_mode == 7) {
+        BuildImageStress(c, time);
+        return;
+    }
+    if (s_mode == 8) {
+        BuildTextStress(c, time);
+        return;
+    }
     const uint32_t n = StressCount();
     const float W = (float)g_width, H = (float)g_height;
 
@@ -579,6 +874,17 @@ static void BuildUI(Context* c, float time, float fps, float frameMs) {
     {   P32PROF_SCOPE("Stress payload");
         BuildStress(c, time);
     }
+    if (s_imageTestOnly) {
+        Stats stp = GetStats();
+        snprintf(s_extraInfo, sizeof(s_extraInfo),
+                 "res %dx%d | prims %u | draws %u | image stress %d/%d @ %.0fx%.0f"
+                 " | target uncapped | vsync off\nbound by: %s",
+                 g_width, g_height, stp.prims, stp.ranges,
+                 s_imageLoadedCount, kImageStressCount,
+                 s_imageNaturalSize.x, s_imageNaturalSize.y,
+                 BottleneckVerdict());
+        return; // dedicated test: leave every sprite unobscured by benchmark UI
+    }
     P32PROF_SCOPE("Windows");
 
     Stats st = GetStats();
@@ -599,8 +905,19 @@ static void BuildUI(Context* c, float time, float fps, float frameMs) {
         Separator();
 
         TextColored(COL32(140, 146, 158, 255), "Stress payload");
-        SliderInt("count 1k..2M (log)##cnt", &s_countExp, 0, 100);
-        TextF("primitives: %u", StressCount());
+        if (s_mode == 7) {
+            TextF("images: %d / %d | native size: %.0f x %.0f",
+                  s_imageLoadedCount, kImageStressCount,
+                  s_imageNaturalSize.x, s_imageNaturalSize.y);
+            TextF("load time: %.1f ms | full RGBA source: %.1f MiB",
+                  s_imageLoadMs,
+                  s_imageLoadedCount * s_imageNaturalSize.x * s_imageNaturalSize.y * 4.0f / 1048576.0f);
+            if (s_imageLoadError[0])
+                TextColored(COL32(255, 90, 90, 255), s_imageLoadError);
+        } else {
+            SliderInt("count 1k..2M (log)##cnt", &s_countExp, 0, 100);
+            TextF("primitives: %u", StressCount());
+        }
         if (Button("Rects##m0"))   { s_mode = 0; } SameLine();
         if (Button("Rounded##m1")) { s_mode = 1; } SameLine();
         if (Button("Circles##m2")) { s_mode = 2; }
@@ -608,9 +925,25 @@ static void BuildUI(Context* c, float time, float fps, float frameMs) {
         if (Button("Widgets##m4")) { s_mode = 4; } SameLine();
         if (Button("Overdraw##m5")){ s_mode = 5; } SameLine();
         if (Button("Shadows##m6")) { s_mode = 6; }
+        if (Button("Images x50##m7")) { s_mode = 7; } SameLine();
+        if (Button("Text##m8")) { s_mode = 8; }
         Checkbox("animate##an", &s_animate);
-        SameLine(); Checkbox("cache stress (bake once, move free)##cs", &s_cacheStress);
-        SameLine(); Checkbox("big alpha quads (fill-bound)##bq", &s_bigQuads);
+        if (s_mode == 8) {
+            SameLine(); Checkbox("wrap+measure (DrawTextOpt)##tw", &s_textWrapped);
+            SameLine(); Checkbox("loaded font (own atlas page)##tf", &s_textAltFont);
+            Text("short strings through the public text API -- what a UI actually emits");
+            if (s_textAltFont && s_textFontError[0])
+                TextColored(COL32(255, 90, 90, 255), s_textFontError);
+        } else if (s_mode == 7) {
+            int target = (int)(s_targetFps + 0.5f);
+            SameLine();
+            if (SliderInt("target fps (0=uncapped)##imagefps", &target, 0, 240))
+                s_targetFps = (float)target;
+            Text("50 full-quality textures, all visible as small fast sprites; position + pixels animate");
+        } else {
+            SameLine(); Checkbox("cache stress (bake once, move free)##cs", &s_cacheStress);
+            SameLine(); Checkbox("big alpha quads (fill-bound)##bq", &s_bigQuads);
+        }
         Checkbox("vsync##vs", &s_vsync);
         SameLine(); Checkbox("extra windows##xw", &s_extraWindows);
         Checkbox("profiler##pf", &s_profiler);
@@ -658,7 +991,8 @@ static void BuildUI(Context* c, float time, float fps, float frameMs) {
         }
     }
 
-    {   P32PROF_SCOPE("DrawList demo");
+    if (!s_imageTestOnly) {
+        P32PROF_SCOPE("DrawList demo");
         ShowDrawListDemo(c);
     }
     if (s_childDemo) ShowChildDemo();
@@ -677,14 +1011,35 @@ static void BuildUI(Context* c, float time, float fps, float frameMs) {
 
     {   P32PROF_SCOPE("Profiler window");
         Stats stp = GetStats();
-        snprintf(s_extraInfo, sizeof(s_extraInfo),
-                 "res %dx%d | prims %u | draws %u | streamed %.1f MB/frame | vsync %s | stress mode %d x %u"
-                 " | budget %s (cpu %.2f%%, gpu %.2f%%, period %.2f ms)\nbound by: %s",
-                 g_width, g_height, stp.prims, stp.ranges,
-                 prim32_dx12::GetGpuStats().bytesStreamed / 1048576.0,
-                 s_vsync ? "on" : "off", s_mode, StressCount(),
-                 s_budget ? "ON" : "off", s_budgetCpu, s_budgetGpu, s_periodMs,
-                 BottleneckVerdict());
+        if (s_mode == 7) {
+            snprintf(s_extraInfo, sizeof(s_extraInfo),
+                     "res %dx%d | prims %u | draws %u | streamed %.1f MB/frame | image stress %d/%d @ %.0fx%.0f"
+                     " | target %.0f fps | vsync %s\nbound by: %s",
+                     g_width, g_height, stp.prims, stp.ranges,
+                     prim32_dx12::GetGpuStats().bytesStreamed / 1048576.0,
+                     s_imageLoadedCount, kImageStressCount,
+                     s_imageNaturalSize.x, s_imageNaturalSize.y,
+                     s_targetFps, s_vsync ? "on" : "off", BottleneckVerdict());
+        } else if (s_mode == 8) {
+            snprintf(s_extraInfo, sizeof(s_extraInfo),
+                     "res %dx%d | prims %u | draws %u | streamed %.1f MB/frame | vsync %s | text stress x %u glyphs"
+                     " | %s | font %s\nbound by: %s",
+                     g_width, g_height, stp.prims, stp.ranges,
+                     prim32_dx12::GetGpuStats().bytesStreamed / 1048576.0,
+                     s_vsync ? "on" : "off", StressCount(),
+                     s_textWrapped ? "wrap+measure (DrawTextOpt)" : "plain DrawText",
+                     s_textAltFont && IsValid(s_textFont) ? "loaded (own atlas page)" : "built-in (slot 0)",
+                     BottleneckVerdict());
+        } else {
+            snprintf(s_extraInfo, sizeof(s_extraInfo),
+                     "res %dx%d | prims %u | draws %u | streamed %.1f MB/frame | vsync %s | stress mode %d x %u"
+                     " | budget %s (cpu %.2f%%, gpu %.2f%%, period %.2f ms)\nbound by: %s",
+                     g_width, g_height, stp.prims, stp.ranges,
+                     prim32_dx12::GetGpuStats().bytesStreamed / 1048576.0,
+                     s_vsync ? "on" : "off", s_mode, StressCount(),
+                     s_budget ? "ON" : "off", s_budgetCpu, s_budgetGpu, s_periodMs,
+                     BottleneckVerdict());
+        }
         p32prof::ShowProfiler(c, &s_profiler, s_extraInfo);
     }
 
@@ -693,7 +1048,9 @@ static void BuildUI(Context* c, float time, float fps, float frameMs) {
     if (Begin("overlay##hud", WF_NoTitleBar | WF_AutoSize | WF_Topmost | WF_NoMove)) {
         TextColored(COL32(255, 220, 120, 255), "Prim32");
         TextF("%.0f fps", fps);
-        TextF("%.2fM prims", GetStats().prims / 1000000.0f);
+        if (s_mode == 7)      TextF("%d images @ %.0f", s_imageLoadedCount, s_targetFps);
+        else if (s_mode == 8) TextF("%.2fM glyphs", GetStats().prims / 1000000.0f);
+        else                  TextF("%.2fM prims", GetStats().prims / 1000000.0f);
     }
     End();
 }
@@ -709,6 +1066,7 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
         g_mouseWheel += GET_WHEEL_DELTA_WPARAM(wp) / 120.0f;
         return 0;
     case WM_KEYDOWN:
+        if (wp == VK_F9) { s_shotPending = true; s_shotDone = false; }
         if (wp == VK_F10) WriteDump();
         if (wp == VK_F11) {
             static WINDOWPLACEMENT wpPrev = { sizeof(wpPrev) };
@@ -763,11 +1121,24 @@ static void ParseArgs() {
         else if (!wcscmp(a, L"--warmup"))               s_dumpAfter = nextF();
         else if (!wcscmp(a, L"--exit-after"))           s_exitAfter = nextF();
         else if (!wcscmp(a, L"--mode"))                 s_mode = nextI();
+        else if (!wcscmp(a, L"--image-test"))           { s_imageTestOnly = true; s_mode = 7; s_profiler = false; }
+        else if (!wcscmp(a, L"--image-path") && hasNext) narrow(argv[++i], s_imagePath, sizeof(s_imagePath));
+        else if (!wcscmp(a, L"--target-fps"))            s_targetFps = nextF();
+        else if (!wcscmp(a, L"--screenshot") && hasNext) narrow(argv[++i], s_shotPath, sizeof(s_shotPath));
+        else if (!wcscmp(a, L"--screenshot-after"))     s_shotAfter = nextF();
+        else if (!wcscmp(a, L"--text-test"))            s_mode = 8;
+        else if (!wcscmp(a, L"--text-wrap"))            s_textWrapped = true;
+        else if (!wcscmp(a, L"--text-loaded-font"))     s_textAltFont = true;
         else if (!wcscmp(a, L"--count-exp"))            s_countExp = nextI();
         else if (!wcscmp(a, L"--width"))                g_width = nextI();
         else if (!wcscmp(a, L"--height"))               g_height = nextI();
         else if (!wcscmp(a, L"--no-animate"))           s_animate = false;
+        // widget-text payload: both panels are dense TextF/label walls, which is
+        // what makes the measure+draw path measurable from a script
+        else if (!wcscmp(a, L"--child-demo"))           s_childDemo = true;
+        else if (!wcscmp(a, L"--extra-windows"))        s_extraWindows = true;
         else if (!wcscmp(a, L"--big-quads"))            s_bigQuads = true;
+        else if (!wcscmp(a, L"--cache-stress"))         s_cacheStress = true;
         else if (!wcscmp(a, L"--vsync"))                s_vsync = true;
         else if (!wcscmp(a, L"--no-profiler"))          s_profiler = false;
         else if (!wcscmp(a, L"--no-gpu-zones"))         s_gpuZones = false;
@@ -776,12 +1147,17 @@ static void ParseArgs() {
             p32prof::SetCsvPath(p); p32prof::SetCsvLog(true);
         }
     }
-    if (s_mode < 0) s_mode = 0; else if (s_mode > 6) s_mode = 6;
+    if (s_mode < 0) s_mode = 0; else if (s_mode > 8) s_mode = 8;
     if (s_countExp < 0) s_countExp = 0; else if (s_countExp > 100) s_countExp = 100;
+    if (s_targetFps < 0.0f) s_targetFps = 0.0f;
+    if (s_targetFps > 1000.0f) s_targetFps = 1000.0f;
     if (g_width < 320) g_width = 320;
     if (g_height < 240) g_height = 240;
     // --exit-after without --warmup still gets a dump, just before quitting
     if (s_exitAfter > 0 && s_dumpAfter <= 0) s_dumpAfter = s_exitAfter;
+    // --screenshot alone captures once the numbers have settled, like the dump
+    if (s_shotPath[0] && s_shotAfter < 0.0f)
+        s_shotAfter = s_dumpAfter > 0.0f ? s_dumpAfter : 1.0f;
     LocalFree(argv);
 }
 
@@ -854,7 +1230,15 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR, int) {
             if (act < 100.0f) s_activeMs += (act - s_activeMs) * 0.1f;
         }
         fpsAccT += dt; fpsAccN++;
-        if (fpsAccT >= 0.25) { fps = (float)(fpsAccN / fpsAccT); fpsAccT = 0; fpsAccN = 0; }
+        if (fpsAccT >= 0.25) {
+            fps = (float)(fpsAccN / fpsAccT); fpsAccT = 0; fpsAccN = 0;
+            if (s_imageTestOnly) {
+                wchar_t title[192];
+                swprintf(title, sizeof(title) / sizeof(title[0]),
+                         L"Prim32 image stress | 50/50 full-quality sprites | %.0f FPS (uncapped)", fps);
+                SetWindowTextW(g_hwnd, title);
+            }
+        }
 
         // pace: wait for this frame slot's previous use (long time here = GPU-bound)
         {
@@ -923,7 +1307,27 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR, int) {
             prim32_dx12::Render(dd, g_cl);
         }
 
-        barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_RENDER_TARGET;
+        // Capture goes through COPY_SOURCE on the way to PRESENT, so a shot
+        // costs one extra barrier and nothing at all on frames without one.
+        const bool shooting = ShouldCaptureNow(time) && EnsureShotBuffer();
+        if (shooting) {
+            barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_RENDER_TARGET;
+            barrier.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE;
+            g_cl->ResourceBarrier(1, &barrier);
+
+            D3D12_TEXTURE_COPY_LOCATION dst = {}, src = {};
+            dst.pResource = s_shotBuf;
+            dst.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+            dst.PlacedFootprint = s_shotFp;
+            src.pResource = g_back[bb];
+            src.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+            src.SubresourceIndex = 0;
+            g_cl->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
+
+            barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_SOURCE;
+        } else {
+            barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_RENDER_TARGET;
+        }
         barrier.Transition.StateAfter = D3D12_RESOURCE_STATE_PRESENT;
         g_cl->ResourceBarrier(1, &barrier);
         g_cl->Close();
@@ -943,9 +1347,21 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR, int) {
         g_slotFence[g_frame] = g_fenceCounter;
         g_frame = (g_frame + 1) % kFrames;
 
+        if (shooting) {                 // the copy has to land before we map
+            WaitIdle();
+            const char* path = s_shotPath[0] ? s_shotPath : "prim32_shot.bmp";
+            if (WriteShotBmp(path)) printf("screenshot: %s (%dx%d)\n", path, s_shotW, s_shotH);
+            s_shotPending = false;
+            s_shotDone = true;
+        }
+
         if (s_budget) {
             P32PROF_SCOPE("BudgetSleep");
             GovernorSleep();
+        } else if (s_targetFps > 0.0f) {
+            P32PROF_SCOPE("TargetFpsSleep");
+            s_periodMs = 1000.0f / s_targetFps;
+            TargetFpsSleep();
         } else {
             s_lastSleepMs = 0; s_periodMs = 0; s_trimCpu = s_trimGpu = 1.0f;
         }
@@ -962,6 +1378,7 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR, int) {
     prim32_dx12::Shutdown();
     DestroyContext(ctx);
     for (UINT i = 0; i < kFrames; i++) { SafeRelease(g_back[i]); SafeRelease(g_alloc[i]); }
+    SafeRelease(s_shotBuf);
     SafeRelease(g_cl); SafeRelease(g_rtvHeap); SafeRelease(g_swap);
     SafeRelease(g_fence); SafeRelease(g_queue); SafeRelease(g_device);
     if (g_fenceEvent) CloseHandle(g_fenceEvent);

@@ -116,6 +116,30 @@ if(PRIM32_BUILD_TESTS)
     )
 
     add_test(NAME prim32_core_tests COMMAND prim32_core_tests)
+
+    # Pins the output of the hand-vectorized text emitter. Needs the real glyph
+    # cache (GDI rasterizer + WIC in the resource layer), but no window or
+    # device: the backend hooks are optional, so it runs headless.
+    if(WIN32)
+        add_executable(prim32_text_emit_tests
+            tests/text_emit_tests.cpp
+            src/prim32.cpp
+            src/prim32_state.cpp
+            src/prim32_resources.cpp
+        )
+        target_compile_features(prim32_text_emit_tests PRIVATE cxx_std_17)
+        target_include_directories(prim32_text_emit_tests PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR}/include
+            ${CMAKE_CURRENT_SOURCE_DIR}/src
+        )
+        target_compile_definitions(prim32_text_emit_tests PRIVATE UNICODE _UNICODE)
+        target_link_libraries(prim32_text_emit_tests PRIVATE gdi32 user32 ole32 windowscodecs)
+        set_target_properties(prim32_text_emit_tests PROPERTIES
+            FOLDER Prim32/Tests
+        )
+
+        add_test(NAME prim32_text_emit_tests COMMAND prim32_text_emit_tests)
+    endif()
 endif()
 
 include(GNUInstallDirs)

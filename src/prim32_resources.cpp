@@ -27,8 +27,16 @@
 #include <stdlib.h>
 #include <string.h>
 #include <stdarg.h>
+#include <math.h>
 #include <prim32/prim32.h>
 #include "prim32_internal.h"
+
+// Coverage AA blended into a non-linear render target renders light-on-dark
+// text noticeably thinner than the outline actually is. Lifting partial
+// coverage compensates. 1.0 = off; lower = heavier text.
+#ifndef PRIM32_GLYPH_GAMMA
+#define PRIM32_GLYPH_GAMMA 0.80f
+#endif
 
 namespace prim32 {
 
@@ -217,6 +225,29 @@ static uint8_t* Scratch(uint8_t** buf, size_t* cap, size_t need) {
 // smeared across two texel columns. Native size + integer metrics is what makes
 // the atlas map 1:1 onto screen pixels.
 
+// The coverage gamma is a property of the glyph BITMAP, not of the pixel being
+// shaded, so it is baked into the atlas here -- once per glyph, ever -- instead
+// of costing a pow() in the pixel shader on every text pixel of every frame.
+// Applied at the copy into the page so both rasterizers get the same curve
+// (GDI hands back 65 levels, FreeType hands back a finished 8-bit bitmap).
+//
+// The sampler then interpolates gamma'd coverage rather than gamma'ing
+// interpolated coverage. Those differ only when a glyph quad lands off the
+// pixel grid, which the whole-pixel snapping in Prim32DrawTextMeasured exists to
+// prevent -- on the intended path the two are identical.
+static const uint8_t* GlyphGammaLut() {
+    static uint8_t lut[256];
+    static bool ready = false;
+    if (!ready) {
+        for (int i = 0; i < 256; i++) {
+            float a = powf((float)i * (1.0f / 255.0f), PRIM32_GLYPH_GAMMA);
+            lut[i] = (uint8_t)(a * 255.0f + 0.5f);
+        }
+        ready = true;
+    }
+    return lut;
+}
+
 // GGO_GRAY8_BITMAP returns 65 coverage levels (0..64) -> expand to 0..255.
 static const uint8_t* Gray65Lut() {
     static uint8_t lut[256];
@@ -336,7 +367,7 @@ bool Prim32AtlasInit(FontAtlas* fa, float sizePx) {
         nd->uv0 = PackUV((float)x / fa->pageW, (float)y / fa->pageH);
         nd->uv1 = PackUV((float)(x + bw) / fa->pageW, (float)(y + bh) / fa->pageH);
         nd->x0 = 1.0f; nd->y0 = (float)-bh;
-        nd->x1 = 1.0f + bw; nd->y1 = 0.0f;
+        nd->w = (float)bw; nd->h = (float)bh;
         nd->advance = bw + 2.0f;
         nd->texSlot = fa->pageSlot;
     }
@@ -377,9 +408,12 @@ Glyph* Prim32GetGlyph(FontAtlas* fa, uint32_t cp) {
                 return &fa->glyphs[0];
             }
         }
-        for (int r = 0; r < bm.h; r++)
-            memcpy(fa->pagePixels + (size_t)(y + r) * fa->pageW + x,
-                   bm.pixels + (size_t)r * bm.pitch, (size_t)bm.w);
+        const uint8_t* gam = GlyphGammaLut();
+        for (int r = 0; r < bm.h; r++) {
+            const uint8_t* src = bm.pixels + (size_t)r * bm.pitch;
+            uint8_t*       dst = fa->pagePixels + (size_t)(y + r) * fa->pageW + x;
+            for (int cx = 0; cx < bm.w; cx++) dst[cx] = gam[src[cx]];
+        }
         const Prim32BackendHooks* hk = Prim32GetBackendHooks();
         if (hk && hk->updateTexture)
             hk->updateTexture(fa->pageSlot, x, y, bm.w, bm.h,
@@ -387,7 +421,7 @@ Glyph* Prim32GetGlyph(FontAtlas* fa, uint32_t cp) {
         gl->uv0 = PackUV((float)x / fa->pageW, (float)y / fa->pageH);
         gl->uv1 = PackUV((float)(x + bm.w) / fa->pageW, (float)(y + bm.h) / fa->pageH);
         gl->x0 = (float)bm.bearingX;      gl->y0 = (float)-bm.bearingY;
-        gl->x1 = gl->x0 + bm.w;           gl->y1 = gl->y0 + bm.h;
+        gl->w  = (float)bm.w;             gl->h  = (float)bm.h;
         gl->texSlot = fa->pageSlot;
     }
     fa->glyphCount++;

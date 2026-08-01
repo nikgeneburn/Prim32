@@ -117,12 +117,18 @@ static inline uint32_t PackUV(float u, float v) {   // unorm16x2
 }
 
 // ------------------------------------------------------------------ font data
+// Layout is load-bearing. The text emitter builds the 32-byte primitive with two
+// SSE loads and two non-temporal stores, so the draw rect must sit at offset 0
+// as origin + SIZE (the origin snaps to the pixel grid, the size is then added
+// untouched — storing the far corner instead would cost a subtract per glyph),
+// and the uv pair must be the 8 bytes directly after it.
 struct Glyph {
+    float    x0, y0, w, h;   // draw rect relative to pen (x, baseline): origin + size
     uint32_t uv0, uv1;       // pre-packed atlas uvs (unorm16x2)
-    float    x0, y0, x1, y1; // draw rect relative to pen (x, baseline)
     float    advance;
     uint32_t texSlot;        // atlas page this glyph lives on
 };
+static_assert(sizeof(Glyph) == 32, "Glyph layout feeds the SIMD text emitter");
 
 // Dynamic Unicode glyph cache. All text APIs take UTF-8; glyphs of ANY script
 // (Latin, Cyrillic, CJK, icon fonts in the Private Use Area, ...) rasterize on
@@ -146,7 +152,7 @@ struct FontAtlas {
     int       pageCount;
     uint32_t  pageSlots[8];          // every page's slot (destroy/inspection)
     // metrics, whole pixels: glyph bitmaps are stored 1:1 with screen pixels,
-    // so fractional metrics would push the pen off the grid (see DrawTextAtlas).
+    // so fractional metrics would push the pen off the grid (see the text emitter).
     float ascent, descent, lineHeight, size;
     // kerning (BMP pairs, sorted), in whole pixels
     uint32_t kernCount;

@@ -77,6 +77,13 @@ const Prim32BackendHooks* Prim32GetBackendHooks();
 struct ResolvedFont { FontAtlas* atlas; };
 ResolvedFont Prim32ResolveFont(FontHandle explicitFont);   // full lookup chain
 
+// The text emitter. Draws the run AND returns what TextSize() would report for
+// it — the pen walk computes the width anyway, so callers whose draw position
+// does not depend on the text size (Text/TextColored/TextF, slider labels) take
+// the measurement from here instead of walking the string a second time.
+Vec2 Prim32DrawTextMeasured(Context* c, FontAtlas* fa, float x, float y, Col col,
+                            const char* text, const char* end);
+
 // Text core (prim32.cpp) — measurement/wrapping shared with DrawTextOpt.
 // UTF-8 aware; CJK ideographs are treated as breakable for wrapping.
 float       Prim32LineWidth(FontAtlas* fa, const char* s, const char* end);
