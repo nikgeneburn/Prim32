@@ -17,7 +17,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
+#include <float.h>
 #include <emmintrin.h>   // SSE2: baseline on x64, and all the text emitter needs
+#include <DirectXPackedVector.h>     // decode the packed half used by the vertex shader
 
 namespace prim32 {
 
@@ -45,6 +47,9 @@ struct ChildFrame {
 };
 static ChildFrame s_childStack[16];
 static int        s_childTop = -1;
+
+// Active BeginListClip (one at a time; cleared every frame).
+static struct { Window* win; float startY, stride; int count; } s_listClip;
 
 static void EnsureUiState() {
     if (s_uiStateReady) return;
@@ -325,10 +330,14 @@ static const int8_t s_noKern[95 * 95] = {};
 // its size get the measurement for free instead of walking the string twice.
 //
 // Templated on the prescan result rather than copied: the two bodies must stay
-// in lockstep, and the text emitter has already been subtly wrong once.
-template <bool Ascii>
+// in lockstep, and the text emitter has already been subtly wrong once. Emit =
+// false compiles the stores out and leaves the pen walk: that is the measure
+// path, so a measurement cannot disagree with what the draw reports.
+template <bool Ascii, bool Emit, bool Checked = false>
 static Vec2 DrawTextRun(Context* c, FontAtlas* fa, float x, float y, Col col,
-                        const char* text, const char* end) {
+                        const char* text, const char* end, const ClipRect* clip = nullptr) {
+    Prim* const base = Emit ? c->prims : nullptr;
+    uint32_t next = Emit ? c->primCount : 0;
     // Glyph bitmaps are stored in the atlas 1:1 with screen pixels, so a quad
     // has to land on whole pixels for the (linear) sampler to return the texel
     // it was given. Half a pixel of offset blends two texel columns into every
@@ -338,7 +347,7 @@ static Vec2 DrawTextRun(Context* c, FontAtlas* fa, float x, float y, Col col,
     const float originX = RoundPx(x);
     float baseline = RoundPx(y + fa->ascent);
     const float lineH = RoundPx(fa->lineHeight);
-    const uint32_t metaBase = PRIM_GLYPH | (c->curClip << 4);
+    const uint32_t metaBase = Emit ? PRIM_GLYPH | (c->curClip << 4) : 0u;
     uint32_t prev = 0;
     const char* s = text;
     // Hoisted out of Kern(): in the ASCII path this is indexed unconditionally.
@@ -352,6 +361,8 @@ static Vec2 DrawTextRun(Context* c, FontAtlas* fa, float x, float y, Col col,
     const __m128 half = _mm_setr_ps(0.5f, 0.5f, 0.0f, 0.0f);
     const __m128 one  = _mm_set1_ps(1.0f);
     const __m128 zero = _mm_setzero_ps();
+    const __m128 flipX0 = _mm_castsi128_ps(_mm_set_epi32(0, 0, 0, INT32_MIN));
+    const __m128 xLimits = Emit ? _mm_setr_ps(-clip->x1, 0, clip->x0, 0) : zero;
     // {color, meta} is invariant inside one call except when a font spills onto
     // a second atlas page, so it is rebuilt on slot change, not per glyph.
     uint32_t curSlot = 0xFFFFFFFFu;
@@ -385,66 +396,105 @@ static Vec2 DrawTextRun(Context* c, FontAtlas* fa, float x, float y, Col col,
             gl = Prim32GlyphFast(fa, cp);
             if (prev) pen = _mm_add_ps(pen, _mm_set_ss(Kern(fa, prev, cp)));
         }
-        if (gl->w > 0.0f) {
-            // A full prim buffer stops the emit but NOT the walk: bailing out
-            // here would hand the caller a short width and shift the layout of
-            // everything after it, on top of the dropped primitives.
-            if (Prim* p = AddPrims(c, 1)) {
-                if (gl->texSlot != curSlot) {
-                    curSlot = gl->texSlot;
-                    colMeta = _mm_setr_epi32((int)col, (int)(metaBase | (curSlot << 16)), 0, 0);
+        if (Emit && gl->w > 0.0f) {
+            // Snap the origin exactly as RoundPx does; the integer bitmap size
+            // in the other two lanes stays untouched.
+            __m128 v = _mm_add_ps(_mm_add_ps(_mm_loadu_ps(&gl->x0), pen), half);
+            __m128 f = _mm_cvtepi32_ps(_mm_cvttps_epi32(v));
+            f = _mm_sub_ps(f, _mm_and_ps(_mm_cmpgt_ps(f, v), one));
+            const __m128 r = _mm_add_ps(_mm_movelh_ps(f, f), _mm_movehl_ps(f, zero));
+            // Test the actual quad in-register: x0 >= clip.x1 or x1 <= clip.x0.
+            // Negating x0 lets one compare check both edges. A partial glyph
+            // keeps its original geometry and UVs; the vertex shader clips it.
+            const __m128 outside = _mm_cmple_ps(_mm_xor_ps(r, flipX0), xLimits);
+            if (!(_mm_movemask_ps(outside) & 5)) {
+                // Only visible glyphs claim capacity. Even a dropped glyph must
+                // advance the pen so the returned size covers the whole string.
+                Prim* p;
+                if constexpr (Checked) p = AddPrims(c, 1);
+                else p = base + next++;
+                if (p) {
+                    if (gl->texSlot != curSlot) {
+                        curSlot = gl->texSlot;
+                        colMeta = _mm_setr_epi32((int)col, (int)(metaBase | (curSlot << 16)), 0, 0);
+                    }
+                    // Write-combined upload memory: two non-temporal stores,
+                    // retired once in EndFrame (or EndCache for local staging).
+                    _mm_stream_si128((__m128i*)p, _mm_castps_si128(r));
+                    _mm_stream_si128((__m128i*)p + 1,
+                        _mm_unpacklo_epi64(_mm_loadl_epi64((const __m128i*)&gl->uv0), colMeta));
                 }
-                // {penX + x0, baseline + y0, w, h}
-                __m128 v = _mm_add_ps(_mm_loadu_ps(&gl->x0), pen);
-                // Snap the ORIGIN to whole pixels and leave the extent exact, so
-                // the quad stays the bitmap's size even if a rasterizer hands back
-                // a fractional advance. This is RoundPx vectorized and bit-identical
-                // to it: truncate toward zero, then pull back the negatives that
-                // rounded the wrong way. w and h are already whole numbers, so their
-                // +0.0 lanes pass through untouched.
-                v = _mm_add_ps(v, half);
-                __m128 f = _mm_cvtepi32_ps(_mm_cvttps_epi32(v));
-                f = _mm_sub_ps(f, _mm_and_ps(_mm_cmpgt_ps(f, v), one));
-                // {gx, gy, gx + w, gy + h} -- two shuffles and an add
-                __m128 r = _mm_add_ps(_mm_movelh_ps(f, f), _mm_movehl_ps(f, zero));
-                // Two non-temporal 16-byte stores instead of eight 4-byte ones. The
-                // destination is write-combined GPU upload memory, which is exactly
-                // what NT stores are for; see the fence in EndFrame().
-                _mm_stream_si128((__m128i*)p, _mm_castps_si128(r));
-                _mm_stream_si128((__m128i*)p + 1,
-                    _mm_unpacklo_epi64(_mm_loadl_epi64((const __m128i*)&gl->uv0), colMeta));
             }
         }
         pen = _mm_add_ps(pen, _mm_load_ss(&gl->advance));
         prev = cp < 0x10000 ? cp : 0;
     }
+    if constexpr (Emit && !Checked) c->primCount = next;
     float w = _mm_cvtss_f32(pen) - originX;
     if (w > maxW) maxW = w;
     if (lines == 0) lines = 1;
     return Vec2{ maxW, fa->lineHeight * (float)lines };
 }
 
-Vec2 Prim32DrawTextMeasured(Context* c, FontAtlas* fa, float x, float y, Col col,
-                            const char* text, const char* end) {
+// What the drawing pen walk would return, without emitting anything.
+static Vec2 MeasureRun(FontAtlas* fa, const char* text, const char* end, float x = 0.0f) {
     if (!end) end = text + strlen(text);
     return Prim32RunIsPrintableAscii(text, end)
-         ? DrawTextRun<true>(c, fa, x, y, col, text, end)
-         : DrawTextRun<false>(c, fa, x, y, col, text, end);
+         ? DrawTextRun<true, false>(nullptr, fa, x, 0, 0, text, end)
+         : DrawTextRun<false, false>(nullptr, fa, x, 0, 0, text, end);
+}
+
+static const ClipRect& GlyphClip(const Context* c);
+
+static Vec2 TextItem(Context* c, FontAtlas* fa, float x, float y, Col col,
+                     const char* text, const char* end, bool cullRows = true) {
+    const ClipRect& cl = GlyphClip(c);
+    if (cl.x1 <= cl.x0 || cl.y1 <= cl.y0) {
+        // Hidden layout items were measured at zero; a direct measured draw
+        // used its snapped x. Keep both even where float additions lose bits.
+        return MeasureRun(fa, text, end, cullRows ? 0.0f : x);
+    }
+    if (cullRows) {
+        // One line of slack each side: accents and descenders can escape the
+        // line box. If the run starts above it, later lines may still reach in.
+        const float lh = fa->lineHeight;
+        if (y - lh >= cl.y1) return MeasureRun(fa, text, end);
+        if (y + 2.0f * lh <= cl.y0) {
+            const Vec2 sz = MeasureRun(fa, text, end);
+            if (y + sz.y + lh <= cl.y0) return sz;
+        }
+    }
+    if (!end) end = text + strlen(text);
+    // Byte length bounds the number of glyphs. Even if that reservation fails,
+    // whitespace, multibyte or clipped glyphs may let the whole run fit.
+    const size_t bytes = (size_t)(end - text);
+    const bool reserved = bytes <= UINT32_MAX && ReservePrims(c, (uint32_t)bytes);
+    const bool ascii = Prim32RunIsPrintableAscii(text, end);
+    if (!reserved)
+        return ascii ? DrawTextRun<true, true, true>(c, fa, x, y, col, text, end, &cl)
+                     : DrawTextRun<false, true, true>(c, fa, x, y, col, text, end, &cl);
+    return ascii ? DrawTextRun<true, true>(c, fa, x, y, col, text, end, &cl)
+                 : DrawTextRun<false, true>(c, fa, x, y, col, text, end, &cl);
+}
+
+Vec2 Prim32DrawTextMeasured(Context* c, FontAtlas* fa, float x, float y, Col col,
+                            const char* text, const char* end) {
+    return TextItem(c, fa, x, y, col, text, end, false);
 }
 
 void DrawText(Context* c, float x, float y, Col col, const char* text, const char* end) {
     ResolvedFont rf = Prim32ResolveFont(InvalidFontHandle);
-    Prim32DrawTextMeasured(c, rf.atlas, x, y, col, text, end);
+    TextItem(c, rf.atlas, x, y, col, text, end);
 }
 void DrawText(Context* c, FontHandle font, float x, float y, Col col, const char* text, const char* end) {
     ResolvedFont rf = Prim32ResolveFont(font);
-    Prim32DrawTextMeasured(c, rf.atlas, x, y, col, text, end);
+    TextItem(c, rf.atlas, x, y, col, text, end);
 }
 
 Vec2 TextSize(Context* c, const char* text, const char* end) {
     (void)c;
     ResolvedFont rf = Prim32ResolveFont(InvalidFontHandle);
-    return Prim32MeasureAtlas(rf.atlas, text, end, 0.0f, 1.0f);
+    return MeasureRun(rf.atlas, text, end);
 }
 
 // bounded / aligned / wrapped text
@@ -503,6 +553,12 @@ static uint32_t AddClip(const ClipRect& r) {
     g->clips[g->clipCount] = r;                    // single write to WC memory
     return g->clipCount++;
 }
+// Begin/End own two clips per window. Any other clip that does not intersect
+// its parent, or a pop below the window's content clip, lets later draws land
+// outside the window rect, which rules that window out of occlusion culling.
+static bool s_windowClip = false;
+static int  s_windowClipDepth = 0;
+
 void PushClip(float x0, float y0, float x1, float y1, bool intersect) {
     ClipRect r = { x0, y0, x1, y1 };
     if (intersect && g->clipStackTop >= 0) {
@@ -511,7 +567,7 @@ void PushClip(float x0, float y0, float x1, float y1, bool intersect) {
         if (r.y0 < c.y0) r.y0 = c.y0;
         if (r.x1 > c.x1) r.x1 = c.x1;
         if (r.y1 > c.y1) r.y1 = c.y1;
-    }
+    } else if (g->curWindow && !s_windowClip) g->curWindow->escapesRect = true;
     if (r.x1 < r.x0) r.x1 = r.x0;
     if (r.y1 < r.y0) r.y1 = r.y0;
     uint32_t idx = AddClip(r);
@@ -521,8 +577,27 @@ void PushClip(float x0, float y0, float x1, float y1, bool intersect) {
 void PopClip() {
     if (g->clipStackTop > 0) g->clipStackTop--;
     g->curClip = g->clipStack[g->clipStackTop];
+    if (g->curWindow && !s_windowClip && g->clipStackTop < s_windowClipDepth) g->curWindow->escapesRect = true;
 }
 static const ClipRect& CurClipRect() { return s_clipShadow[g->clipStackTop]; }
+
+static const ClipRect& GlyphClip(const Context* c) {
+    // BeginCache installs a layer-local stack; the display clip would throw
+    // away glyphs that can be moved onscreen at replay. Never read c->clips
+    // back: in a frame that is write-combined upload memory.
+    const uint32_t idx = c->curClip;
+    int top = c->clipStackTop;
+    if (c != g || top < 0 || idx >= c->clipCount || idx >= 4096 || c->clipStack[top] != idx) {
+        // In particular, a push beyond the fixed stack may have reached the
+        // GPU table without leaving a shadow. Let the shader clip instead.
+        static const ClipRect unbounded = { -FLT_MAX, -FLT_MAX, FLT_MAX, FLT_MAX };
+        return unbounded;
+    }
+    // A full clip table reuses its parent's index. The requested rectangles
+    // on those stack entries were never uploaded; use the original shadow.
+    while (top > 0 && c->clipStack[top - 1] == idx) --top;
+    return s_clipShadow[top];
+}
 
 // ------------------------------------------------------------------ lifecycle
 Context* CreateContext(const FontDesc* fd) {
@@ -581,7 +656,7 @@ void NewFrame(const FrameMem& mem, const IO& io) {
     c->io = io;
 
     // frame memory (mapped GPU upload heap — write-only!)
-    c->prims = mem.prims; c->primCap = mem.primCap; c->primCount = 0;
+    c->prims = mem.prims; c->primCap = mem.primCap; c->primCount = 0; c->primPeak = 0;
     c->clips = mem.clips; c->clipCap = mem.clipCap; c->clipCount = 0;
     c->overflow = false;
     c->insideFrame = true;
@@ -604,11 +679,18 @@ void NewFrame(const FrameMem& mem, const IO& io) {
     c->hotId = 0;
 
     s_itemCount = 0; s_segStart = 0;
+    s_listClip.win = nullptr;
     c->curWindow = nullptr;
     s_childTop = -1;
     EnsureUiState();
     if ((c->frameNum & 127u) == 0u && c->frameNum > 180u)
         Prim32StateStorePrune(&s_uiState, c->frameNum - 180u);
+}
+
+bool GrowFrame(Context* c, uint32_t n) {
+    if (c->recLayer) return false;   // a cached layer records into its own fixed block
+    const Prim32BackendHooks* hooks = Prim32GetBackendHooks();
+    return hooks && hooks->growFrame && hooks->growFrame(c->primCount, n, &c->prims, &c->primCap);
 }
 
 static void FlushLooseSeg() {
@@ -623,38 +705,98 @@ void BeginLayer(LayerId layer) { FlushLooseSeg(); g->curLayer = layer; }
 void EndLayer()                { FlushLooseSeg(); g->curLayer = LAYER_BACKGROUND; }
 
 // ------------------------------------------------------------- cached layers
-static uint32_t s_nextLayerId = 0;
+static bool s_layerUsed[256];
 
-CachedLayer* CreateCachedLayer(uint32_t maxPrims, const char* name) {
-    if (s_nextLayerId >= 256) return nullptr;
+CachedLayer* CreateCachedLayer(uint32_t maxPrims, const char* name, uint32_t flags) {
+    uint32_t id = 0;
+    while (id < 256 && s_layerUsed[id]) ++id;
+    if (!maxPrims || id == 256) return nullptr;
     CachedLayer* l = (CachedLayer*)calloc(1, sizeof(CachedLayer));
-    l->prims = (Prim*)malloc((size_t)maxPrims * sizeof(Prim));
+    if (!l) return nullptr;
+    l->prims = (Prim*)VirtualAlloc(nullptr, (size_t)maxPrims * sizeof(Prim), MEM_RESERVE, PAGE_READWRITE);
+    if (!l->prims) { free(l); return nullptr; }
     l->primCap = maxPrims;
-    l->id = s_nextLayerId++;
+    l->id = id; s_layerUsed[id] = true;
     l->name = name ? name : "(cached)";
+    l->flags = flags;
     return l;
 }
 void DestroyCachedLayer(CachedLayer* l) {
     if (!l) return;
-    free(l->prims);
+    if (g && g->recLayer == l) EndCache();
+    // A layer may be destroyed after DrawCached but before submitting that frame.
+    uint32_t n = 0;
+    for (uint32_t i = 0; i < s_itemCount; ++i)
+        if (s_items[i].cache != l) s_items[n++] = s_items[i];
+    s_itemCount = n;
+    if (g) {
+        DrawData& dd = g->drawData;
+        n = 0;
+        for (uint32_t i = 0; i < dd.rangeCount; ++i)
+            if (dd.ranges[i].cache != l) dd.ranges[n++] = dd.ranges[i];
+        dd.rangeCount = n;
+    }
+    const Prim32BackendHooks* hooks = Prim32GetBackendHooks();
+    if (hooks && hooks->releaseCache) hooks->releaseCache(l->id);
+    s_layerUsed[l->id] = false;
+    VirtualFree(l->prims, 0, MEM_RELEASE);
     free(l);
+}
+
+void Prim32ReleaseCacheStaging(CachedLayer* l) {
+    VirtualFree(l->prims, 0, MEM_DECOMMIT);   // whole reservation, address remains stable
+}
+
+static ClipRect CacheBounds(const CachedLayer& l) {
+    ClipRect bounds = {};
+    bool any = false;
+    for (uint32_t i = 0; i < l.primCount; ++i) {
+        const Prim& p = l.prims[i];
+        const uint32_t type = p.meta & 15u;
+        ClipRect r = { p.x0, p.y0, p.x1, p.y1 };
+        if (type == PRIM_LINE || type == PRIM_SHADOW) {
+            const float pb = DirectX::PackedVector::XMConvertHalfToFloat((uint16_t)(p.uv0 >> 16));
+            if (type == PRIM_LINE) {
+                const float pad = pb * 0.5f + 1.5f;
+                r = { fminf(p.x0, p.x1) - pad, fminf(p.y0, p.y1) - pad,
+                      fmaxf(p.x0, p.x1) + pad, fmaxf(p.y0, p.y1) + pad };
+            } else {
+                const float pad = fmaxf(pb, 0.5f) * 1.70f;
+                r.x0 -= pad; r.y0 -= pad; r.x1 += pad; r.y1 += pad;
+            }
+        }
+        uint32_t ci = (p.meta >> 4) & 4095u;
+        if (ci >= l.clipCount) continue;
+        const ClipRect& c = l.clips[ci];
+        r = { fmaxf(r.x0, c.x0), fmaxf(r.y0, c.y0), fminf(r.x1, c.x1), fminf(r.y1, c.y1) };
+        if (!(r.x0 < r.x1 && r.y0 < r.y1)) continue;
+        if (!any) { bounds = r; any = true; }
+        else bounds = { fminf(bounds.x0, r.x0), fminf(bounds.y0, r.y0),
+                        fmaxf(bounds.x1, r.x1), fmaxf(bounds.y1, r.y1) };
+    }
+    return bounds;
 }
 
 // Redirect the context's emission into the layer's CPU staging. All draw
 // APIs work unchanged; coordinates are layer-local (offset at DrawCached).
 static ClipRect s_clipShadowSave[32];
+static uint32_t s_clipStackSave[32];
 
 void BeginCache(CachedLayer* l) {
     Context* c = g;
     if (!l || c->recLayer || c->curWindow) return;
     c->recLayer = l;
-    l->recording = true;
+    l->recording = VirtualAlloc(l->prims, (size_t)l->primCap * sizeof(Prim),
+                                MEM_COMMIT, PAGE_READWRITE) != nullptr;
+    if (!l->recording) c->overflow = true;  // discard this recording, preserve the previous version
+    memcpy(s_clipStackSave, c->clipStack, sizeof(s_clipStackSave));
     memcpy(s_clipShadowSave, s_clipShadow, sizeof(s_clipShadow));
     c->savePrims = c->prims;   c->savePrimCount = c->primCount; c->savePrimCap = c->primCap;
+    c->savePrimPeak = c->primPeak;   // reservations made while recording are the layer's, not the frame's
     c->saveClips = c->clips;   c->saveClipCount = c->clipCount; c->saveClipCap = c->clipCap;
     c->saveCurClip = c->curClip; c->saveClipStackTop = c->clipStackTop;
-    c->prims = l->prims;  c->primCount = 0; c->primCap = l->primCap;
-    c->clips = l->clips;  c->clipCount = 0; c->clipCap = 16;
+    c->prims = l->prims;  c->primCount = 0; c->primCap = l->recording ? l->primCap : 0;
+    c->clips = l->clips;  c->clipCount = 0; c->clipCap = l->recording ? 16 : 0;
     c->clipStackTop = -1;
     PushClip(-1e7f, -1e7f, 1e7f, 1e7f, false);     // clip 0: unbounded
 }
@@ -662,14 +804,28 @@ void EndCache() {
     Context* c = g;
     CachedLayer* l = c->recLayer;
     if (!l) return;
-    l->primCount = c->primCount;
-    l->clipCount = c->clipCount;
-    l->version++;
-    l->recording = false;
+    if (l->recording) {
+        _mm_sfence();   // retire non-temporal emitters before reading bounds or decommitting pages
+        l->primCount = c->primCount;
+        l->clipCount = c->clipCount;
+        l->bounds = (l->flags & CACHE_RASTERIZE) ? CacheBounds(*l) : ClipRect{};
+        static const size_t page = [] { SYSTEM_INFO si; GetSystemInfo(&si); return (size_t)si.dwPageSize; }();
+        const size_t used = ((size_t)l->primCount * sizeof(Prim) + page - 1) & ~(page - 1);
+        const size_t cap = (size_t)l->primCap * sizeof(Prim);
+        if (used < cap) VirtualFree((uint8_t*)l->prims + used, cap - used, MEM_DECOMMIT);
+        ++l->version;
+        if (!l->primCount) {
+            const Prim32BackendHooks* hooks = Prim32GetBackendHooks();
+            if (hooks && hooks->releaseCache) hooks->releaseCache(l->id);
+        }
+        l->recording = false;
+    }
     c->recLayer = nullptr;
     c->prims = c->savePrims;   c->primCount = c->savePrimCount; c->primCap = c->savePrimCap;
+    c->primPeak = c->savePrimPeak;
     c->clips = c->saveClips;   c->clipCount = c->saveClipCount; c->clipCap = c->saveClipCap;
     c->curClip = c->saveCurClip; c->clipStackTop = c->saveClipStackTop;
+    memcpy(c->clipStack, s_clipStackSave, sizeof(s_clipStackSave));
     memcpy(s_clipShadow, s_clipShadowSave, sizeof(s_clipShadow));
 }
 
@@ -679,14 +835,16 @@ void DrawCached(CachedLayer* l, Vec2 offset) {
     Context* c = g;
     if (!l || c->recLayer || !l->primCount || s_itemCount >= 96) return;
     FlushLooseSeg();
+    if (s_itemCount >= 96) return;   // flushing a loose segment can take the last item
     uint32_t base = c->clipCount;
-    if (base + l->clipCount > c->clipCap) return;  // clip table full
-    for (uint32_t i = 0; i < l->clipCount; i++) {  // rebased + offset copies
-        ClipRect r = l->clips[i];
-        r.x0 += offset.x; r.y0 += offset.y; r.x1 += offset.x; r.y1 += offset.y;
-        c->clips[base + i] = r;                    // single WC write each
-    }
-    c->clipCount = base + l->clipCount;
+    if (l->clipCount <= c->clipCap - base) {
+        for (uint32_t i = 0; i < l->clipCount; i++) {
+            ClipRect r = l->clips[i];
+            r.x0 += offset.x; r.y0 += offset.y; r.x1 += offset.x; r.y1 += offset.y;
+            c->clips[base + i] = r;                    // single WC write each
+        }
+        c->clipCount += l->clipCount;
+    } else base = UINT32_MAX;   // backend uses the block's layer-local clips instead
     s_items[s_itemCount++] = { 0, l->primCount, l, offset.x, offset.y, base, (uint8_t)c->curLayer };
 }
 
@@ -716,9 +874,27 @@ DrawData* EndFrame() {
         while (b && key(order[b - 1]) > key(w)) { order[b] = order[b - 1]; b--; }
         order[b] = w;
     }
-    for (uint32_t i = 0; i < n && dd->rangeCount < 160; i++)
-        dd->ranges[dd->rangeCount++] = { order[i]->primStart, order[i]->primEnd - order[i]->primStart,
-                                         order[i]->name, nullptr, 0, 0, 0 };
+    // A window whose whole footprint lies under the opaque body of a window
+    // above it contributes nothing: drop its draw. (Its primitives are already
+    // in the stream; what this saves is their vertex and pixel work.)
+    for (uint32_t i = 0; i < n && dd->rangeCount < 160; i++) {
+        const Window* lo = order[i];
+        bool hidden = false;
+        if (!lo->escapesRect) {
+            const float pad = lo->shadowDrawn ? 18.0f : 0.0f;   // offset (3,4) + 1.7 x softness 8
+            const float fx0 = lo->pos.x - pad, fy0 = lo->pos.y - pad;
+            const float fx1 = lo->pos.x + lo->size.x + pad, fy1 = lo->pos.y + lo->size.y + pad;
+            for (uint32_t j = i + 1; j < n && !hidden; j++) {
+                const Window* hi = order[j];
+                const float in = hi->opaqueInset;
+                hidden = in > 0.0f && fx0 >= hi->pos.x + in && fy0 >= hi->pos.y + in &&
+                         fx1 <= hi->pos.x + hi->size.x - in && fy1 <= hi->pos.y + hi->size.y - in;
+            }
+        }
+        if (hidden) continue;
+        dd->ranges[dd->rangeCount++] = { lo->primStart, lo->primEnd - lo->primStart,
+                                         lo->name, nullptr, 0, 0, 0 };
+    }
 
     // foreground items last: above every window
     for (uint32_t i = 0; i < s_itemCount && dd->rangeCount < 160; i++) {
@@ -729,6 +905,7 @@ DrawData* EndFrame() {
     }
 
     dd->totalPrims = c->primCount;
+    dd->reservedPrims = c->primPeak > c->primCount ? c->primPeak : c->primCount;
     dd->clipCount  = c->clipCount;
 
     c->stats.prims  = c->primCount;
@@ -778,8 +955,11 @@ static float ContentLineX() {
     return g->curWindow ? g->curWindow->pos.x + g->style.windowPadding.x : 0.0f;
 }
 
+static const uint32_t kPrimHeadroom = 4096;   // free prims guaranteed after every window, widget and text call
+
 static void ItemAdd(float w, float h) {
     Window* win = g->curWindow; if (!win) return;
+    ReservePrims(g, kPrimHeadroom);
     float x1 = win->cursor.x + w, y1 = win->cursor.y + h;
     if (g->lastItemFromBehavior) {
         g->lastItemFromBehavior = false;      // rect already set by ButtonBehavior
@@ -1024,33 +1204,67 @@ bool Begin(const char* name, uint32_t flags) {
         }
     }
 
+    ReservePrims(c, kPrimHeadroom);
     w->primStart = c->primCount;
+    w->shadowDrawn = w->escapesRect = false;
+    s_windowClipDepth = 0;            // chrome below pushes and pops its own clips
+    w->opaqueInset = 0.0f;
     bool focused = (c->activeWindow == id) || (c->hoveredWindow == id);
 
     if (!(flags & WF_NoBackground)) {
-        // Soft shadows expand by softness*3 in the pixel shader. A 720x860
-        // profiler window becomes ~800k SDF pixels alone. Skip on demand and
-        // for large windows; keep a cheaper halo on normal panels.
-        const bool wantShadow = !(flags & WF_NoShadow) && (w->size.x * w->size.y) < 180000.0f;
-        if (wantShadow)
-            DrawShadow(c, w->pos.x + 3, w->pos.y + 4, w->pos.x + w->size.x + 3, w->pos.y + w->size.y + 4,
-                       COL32(0, 0, 0, 110), st.windowRounding, 8.0f);
-        DrawRectRounded(c, w->pos.x, w->pos.y, w->pos.x + w->size.x, w->pos.y + w->size.y,
-                        st.colors[ZC_WindowBg], st.windowRounding);
+        const float x0 = w->pos.x, y0 = w->pos.y, x1 = x0 + w->size.x, y1 = y0 + w->size.y;
+        // Inside the rect shrunk by the corner radius an opaque background covers
+        // every pixel completely, including the antialiased edge.
+        const float inset = st.windowRounding > 1.0f ? st.windowRounding : 1.0f;
+        const bool opaque = (st.colors[ZC_WindowBg] >> 24) == 255u;
+        if (opaque) w->opaqueInset = inset;
+        // The shadow sits under the window, so with an opaque background only the
+        // ring poking out around it is ever seen: draw just that ring (the same
+        // shadow four times, each clipped to one side of the covered interior).
+        // A translucent background shows the shadow through, so it keeps the
+        // whole quad. Large windows have no shadow either way: that is part of
+        // the look by now, whatever it costs.
+        const bool ring = opaque && x1 - x0 > 2.0f * inset && y1 - y0 > 2.0f * inset &&
+                          c->clipCount + 4 <= c->clipCap && c->clipStackTop < 30;
+        if (!(flags & WF_NoShadow) && (w->size.x * w->size.y) < 180000.0f) {
+            w->shadowDrawn = true;
+            const Col sc = COL32(0, 0, 0, 110);
+            if (ring) {
+                const float hx0 = x0 + inset, hy0 = y0 + inset, hx1 = x1 - inset, hy1 = y1 - inset, big = 1e7f;
+                const ClipRect strips[4] = { { -big, -big, big, hy0 }, { -big, hy1, big, big },
+                                             { -big, hy0, hx0, hy1 }, { hx1, hy0, big, hy1 } };
+                for (const ClipRect& s : strips) {
+                    PushClip(s.x0, s.y0, s.x1, s.y1, true);
+                    DrawShadow(c, x0 + 3, y0 + 4, x1 + 3, y1 + 4, sc, st.windowRounding, 8.0f);
+                    PopClip();
+                }
+            } else {
+                DrawShadow(c, x0 + 3, y0 + 4, x1 + 3, y1 + 4, sc, st.windowRounding, 8.0f);
+            }
+        }
+        DrawRectRounded(c, x0, y0, x1, y1, st.colors[ZC_WindowBg], st.windowRounding);
         if (tbh > 0) {
-            PushClip(w->pos.x, w->pos.y, w->pos.x + w->size.x, w->pos.y + tbh, false);
-            DrawRectRounded(c, w->pos.x, w->pos.y, w->pos.x + w->size.x, w->pos.y + tbh + st.windowRounding,
+            s_windowClip = true;
+            PushClip(x0, y0, x1, y0 + tbh, false);
+            s_windowClip = false;
+            DrawRectRounded(c, x0, y0, x1, y0 + tbh + st.windowRounding,
                             st.colors[focused ? ZC_TitleBarActive : ZC_TitleBar], st.windowRounding);
             PopClip();
-            DrawText(c, w->pos.x + st.windowPadding.x,
-                     w->pos.y + (tbh - GetFontLineHeight()) * 0.5f, st.colors[ZC_Text], name, LabelEnd(name));
+            // The title is not clipped to the window: a long one runs past its edge.
+            ResolvedFont rf = Prim32ResolveFont(InvalidFontHandle);
+            const float tx = x0 + st.windowPadding.x;
+            const Vec2 ts = Prim32DrawTextMeasured(c, rf.atlas, tx, y0 + (tbh - GetFontLineHeight()) * 0.5f,
+                                                   st.colors[ZC_Text], name, LabelEnd(name));
+            if (tx + ts.x > x1 - inset) w->escapesRect = true;
         }
         if (st.borderSize > 0)
-            DrawRectStroke(c, w->pos.x, w->pos.y, w->pos.x + w->size.x, w->pos.y + w->size.y,
-                           st.colors[ZC_Border], st.windowRounding, st.borderSize);
+            DrawRectStroke(c, x0, y0, x1, y1, st.colors[ZC_Border], st.windowRounding, st.borderSize);
     }
 
+    s_windowClip = true;
     PushClip(w->pos.x, w->pos.y + tbh, w->pos.x + w->size.x, w->pos.y + w->size.y, false);
+    s_windowClip = false;
+    s_windowClipDepth = c->clipStackTop;
     w->cursor = { w->pos.x + st.windowPadding.x, w->pos.y + tbh + st.windowPadding.y };
     w->contentMax = w->cursor;
     w->lineH = w->prevLineH = 0;
@@ -1062,7 +1276,9 @@ void End() {
     Context* c = g;
     Window* w = c->curWindow; if (!w) return;
     while (s_childTop >= 0) EndChild();   // tolerate unbalanced BeginChild
+    s_windowClip = true;
     PopClip();
+    s_windowClip = false;
     w->primEnd = c->primCount;
     if (w->flags & WF_AutoSize)
         w->autoSizeStore = { w->contentMax.x - w->pos.x + c->style.windowPadding.x,
@@ -1071,21 +1287,164 @@ void End() {
     s_segStart = c->primCount;
 }
 
+// ----------------------------------------------------------------- formatting
+static const double   kPow10d[10] = { 1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9 };
+
+// printf for the specs UI text is made of, several times faster than the CRT
+// (no locale, no state machine). Returns false, possibly after writing a
+// prefix, for anything it does not reproduce exactly; the caller then runs
+// vsnprintf over the same arguments. *len is the untruncated length.
+static bool FastVFormat(char* out, size_t cap, const char* fmt, va_list ap, int* len) {
+    size_t n = 0;
+    char tmp[24];
+    for (const char* f = fmt; *f; ) {
+        if (*f != '%') { if (n + 1 < cap) out[n] = *f; n++; f++; continue; }
+        f++;
+        if (*f == '%') { if (n + 1 < cap) out[n] = '%'; n++; f++; continue; }
+        bool zero = false, plus = false;
+        for (;; f++) { if (*f == '0') zero = true; else if (*f == '+') plus = true; else break; }
+        int width = 0, prec = -1;
+        if (*f >= '1' && *f <= '9') { width = *f++ - '0'; if (*f >= '0' && *f <= '9') width = width * 10 + (*f++ - '0'); }
+        if (*f == '.') {
+            f++;
+            if (*f < '0' || *f > '9') return false;
+            prec = *f++ - '0';
+        }
+        const bool ll = f[0] == 'l' && f[1] == 'l';
+        if (ll) f += 2;
+        const char conv = *f++;
+        int digits = 0;
+        bool neg = false;
+        switch (conv) {
+        case 's': {
+            if (zero || plus || width || prec >= 0 || ll) return false;
+            const char* s = va_arg(ap, const char*);
+            if (!s) return false;
+            for (; *s; s++, n++) if (n + 1 < cap) out[n] = *s;
+        } continue;
+        case 'c':
+            if (zero || plus || width || prec >= 0 || ll) return false;
+            if (n + 1 < cap) out[n] = (char)va_arg(ap, int); else (void)va_arg(ap, int);
+            n++;
+            continue;
+        case 'd': case 'i': case 'u': {
+            if (prec >= 0) return false;
+            uint64_t mag;
+            if (conv == 'u') {
+                mag = ll ? va_arg(ap, unsigned long long) : va_arg(ap, unsigned int);
+                plus = false;                       // the sign flag does not apply to unsigned
+            } else {
+                const long long v = ll ? va_arg(ap, long long) : va_arg(ap, int);
+                neg = v < 0;
+                mag = neg ? 0ull - (uint64_t)v : (uint64_t)v;
+            }
+            do { tmp[digits++] = (char)('0' + mag % 10u); mag /= 10u; } while (mag);
+        } break;
+        case 'f': {
+            if (ll) return false;
+            if (prec < 0) prec = 6;
+            const double v = va_arg(ap, double);
+            uint64_t bits; memcpy(&bits, &v, sizeof(bits));
+            if (((bits >> 52) & 0x7FFu) == 0x7FFu) return false;      // inf / nan
+            neg = (bits >> 63) != 0;                                   // includes -0.0, like printf
+            bits &= ~(1ull << 63);
+            double a; memcpy(&a, &bits, sizeof(a));
+            const double scaled = a * kPow10d[prec];
+            if (!(scaled < 4503599627370496.0)) return false;          // 2^52: digits no longer exact
+            const double whole = floor(scaled), frac = scaled - whole;
+            // printf rounds the exact value. The product above is off by at most
+            // half an ulp, which can only flip the decision this close to a tie.
+            const double tie = frac - 0.5;
+            if ((tie < 0 ? -tie : tie) <= scaled * 4.5e-16) return false;
+            uint64_t m = (uint64_t)whole + (frac > 0.5 ? 1u : 0u);
+            for (int i = 0; i < prec; i++) { tmp[digits++] = (char)('0' + m % 10u); m /= 10u; }
+            if (prec) tmp[digits++] = '.';
+            do { tmp[digits++] = (char)('0' + m % 10u); m /= 10u; } while (m);
+        } break;
+        default: return false;
+        }
+        const char sign = neg ? '-' : plus ? '+' : 0;
+        const int total = digits + (sign ? 1 : 0);
+        if (!zero) for (int i = total; i < width; i++, n++) if (n + 1 < cap) out[n] = ' ';
+        if (sign) { if (n + 1 < cap) out[n] = sign; n++; }
+        if (zero) for (int i = total; i < width; i++, n++) if (n + 1 < cap) out[n] = '0';
+        while (digits) { if (n + 1 < cap) out[n] = tmp[digits - 1]; n++; digits--; }
+    }
+    if (cap) out[n < cap ? n : cap - 1] = 0;
+    *len = (int)n;
+    return true;
+}
+
+static int VFormat(char* out, size_t cap, const char* fmt, va_list ap) {
+    va_list retry; va_copy(retry, ap);
+    int len = 0;
+    if (!FastVFormat(out, cap, fmt, ap, &len)) len = vsnprintf(out, cap, fmt, retry);
+    va_end(retry);
+    if (len < 0 || !cap) return 0;
+    return len < (int)cap ? len : (int)cap - 1;
+}
+
+int Format(char* out, size_t cap, const char* fmt, ...) {
+    va_list ap; va_start(ap, fmt);
+    const int len = VFormat(out, cap, fmt, ap);
+    va_end(ap);
+    return len;
+}
+
 // ------------------------------------------------------------------- widgets
-void Text(const char* text) { TextColored(g->style.colors[ZC_Text], text); }
-void TextColored(Col col, const char* text) {
+// Widgets that cannot touch the clip rect keep their layout and interaction
+// and emit nothing. Vertical only: that is the direction lists scroll in, and
+// labels overhang their item sideways.
+static inline bool ItemHiddenY(float y0, float y1) {
+    const ClipRect& cl = CurClipRect();
+    return cl.x1 <= cl.x0 || cl.y1 <= cl.y0 || y0 >= cl.y1 || y1 <= cl.y0;
+}
+
+static void TextLine(Col col, const char* text, const char* end) {
     Context* c = g; Window* w = c->curWindow; if (!w) return;
     // The draw position does not depend on the size, so one walk does both.
     ResolvedFont rf = Prim32ResolveFont(InvalidFontHandle);
-    Vec2 sz = Prim32DrawTextMeasured(c, rf.atlas, w->cursor.x, w->cursor.y, col, text, nullptr);
+    Vec2 sz = TextItem(c, rf.atlas, w->cursor.x, w->cursor.y, col, text, end);
     ItemAdd(sz.x, sz.y);
 }
+void Text(const char* text) { TextLine(g->style.colors[ZC_Text], text, nullptr); }
+void TextColored(Col col, const char* text) { TextLine(col, text, nullptr); }
 void TextF(const char* fmt, ...) {
     Context* c = g;
     va_list ap; va_start(ap, fmt);
-    vsnprintf(c->textScratch, sizeof(c->textScratch), fmt, ap);
+    const int len = VFormat(c->textScratch, sizeof(c->textScratch), fmt, ap);
     va_end(ap);
-    Text(c->textScratch);
+    TextLine(c->style.colors[ZC_Text], c->textScratch, c->textScratch + len);
+}
+
+bool BeginListClip(int rowCount, float rowHeight, int* first, int* last) {
+    Context* c = g; Window* w = c->curWindow;
+    *first = *last = 0;
+    if (!w || s_listClip.win || rowCount <= 0) return false;
+    if (rowHeight <= 0) rowHeight = Prim32ResolveFont(InvalidFontHandle).atlas->lineHeight;
+    const float stride = rowHeight + c->style.itemSpacing.y;
+    const ClipRect& cl = CurClipRect();
+    const float y = w->cursor.y;
+    // one row of slack each way, for the same reason TextItem keeps a line
+    float a = floorf((cl.y0 - y) / stride) - 1.0f, b = ceilf((cl.y1 - y) / stride) + 1.0f;
+    if (cl.x1 <= cl.x0 || cl.y1 <= cl.y0) a = b = 0.0f;
+    if (a < 0.0f) a = 0.0f;
+    if (b > (float)rowCount) b = (float)rowCount;
+    if (b < a) b = a;
+    s_listClip = { w, y, stride, rowCount };
+    w->cursor.y = y + a * stride;
+    *first = (int)a; *last = (int)b;
+    return b > a;
+}
+void EndListClip() {
+    Window* w = g->curWindow;
+    if (!w || s_listClip.win != w) return;
+    const float endY = s_listClip.startY + (float)s_listClip.count * s_listClip.stride;
+    const float bottom = endY - g->style.itemSpacing.y;
+    if (bottom > w->contentMax.y) w->contentMax.y = bottom;
+    w->cursor = { ContentLineX(), endY };
+    w->lineH = 0;
+    s_listClip.win = nullptr;
 }
 
 bool Button(const char* label, Vec2 size) {
@@ -1098,9 +1457,11 @@ bool Button(const char* label, Vec2 size) {
     float x0 = w->cursor.x, y0 = w->cursor.y;
     uint32_t id = GetID(label);
     BtnState bs = ButtonBehavior(x0, y0, x0 + bw, y0 + bh, id);
-    Col col = st.colors[bs.held ? ZC_ButtonActive : bs.hovered ? ZC_ButtonHovered : ZC_Button];
-    DrawRectRounded(c, x0, y0, x0 + bw, y0 + bh, col, st.frameRounding);
-    DrawText(c, x0 + (bw - ts.x) * 0.5f, y0 + (bh - ts.y) * 0.5f, st.colors[ZC_Text], label, lblEnd);
+    if (!ItemHiddenY(y0 - ts.y, y0 + bh + ts.y)) {
+        Col col = st.colors[bs.held ? ZC_ButtonActive : bs.hovered ? ZC_ButtonHovered : ZC_Button];
+        DrawRectRounded(c, x0, y0, x0 + bw, y0 + bh, col, st.frameRounding);
+        DrawText(c, x0 + (bw - ts.x) * 0.5f, y0 + (bh - ts.y) * 0.5f, st.colors[ZC_Text], label, lblEnd);
+    }
     ItemAdd(bw, bh);
     return bs.clicked;
 }
@@ -1124,14 +1485,16 @@ bool Checkbox(const char* label, bool* v) {
     Vec2 ts = TextSize(c, label, lblEnd);
     BtnState bs = ButtonBehavior(x0, y0, x0 + sz + st.itemSpacing.x + ts.x, y0 + sz, id);
     if (bs.clicked) *v = !*v;
-    Col bg = st.colors[bs.held ? ZC_FrameBgActive : bs.hovered ? ZC_FrameBgHovered : ZC_FrameBg];
-    DrawRectRounded(c, x0, y0, x0 + sz, y0 + sz, bg, 3.0f);
-    if (*v) {
-        float p = sz * 0.22f;
-        DrawLine(c, x0 + p, y0 + sz * 0.55f, x0 + sz * 0.42f, y0 + sz - p, st.colors[ZC_CheckMark], 2.2f);
-        DrawLine(c, x0 + sz * 0.42f, y0 + sz - p, x0 + sz - p, y0 + p, st.colors[ZC_CheckMark], 2.2f);
+    if (!ItemHiddenY(y0 - ts.y, y0 + sz + ts.y)) {
+        Col bg = st.colors[bs.held ? ZC_FrameBgActive : bs.hovered ? ZC_FrameBgHovered : ZC_FrameBg];
+        DrawRectRounded(c, x0, y0, x0 + sz, y0 + sz, bg, 3.0f);
+        if (*v) {
+            float p = sz * 0.22f;
+            DrawLine(c, x0 + p, y0 + sz * 0.55f, x0 + sz * 0.42f, y0 + sz - p, st.colors[ZC_CheckMark], 2.2f);
+            DrawLine(c, x0 + sz * 0.42f, y0 + sz - p, x0 + sz - p, y0 + p, st.colors[ZC_CheckMark], 2.2f);
+        }
+        DrawText(c, x0 + sz + st.itemSpacing.x, y0 + (sz - ts.y) * 0.5f, st.colors[ZC_Text], label, lblEnd);
     }
-    DrawText(c, x0 + sz + st.itemSpacing.x, y0 + (sz - ts.y) * 0.5f, st.colors[ZC_Text], label, lblEnd);
     ItemAdd(sz + st.itemSpacing.x + ts.x, st.frameHeight - 2);
     return bs.clicked;
 }
@@ -1152,31 +1515,35 @@ static bool SliderScalar(const char* label, float* v, float vMin, float vMax, co
         float nv = vMin + t * (vMax - vMin);
         if (nv != *v) { *v = nv; changed = true; }
     }
-    Col bg = st.colors[bs.held ? ZC_FrameBgActive : bs.hovered ? ZC_FrameBgHovered : ZC_FrameBg];
-    DrawRectRounded(c, x0, y0, x1, y1, bg, st.frameRounding);
-    float t = (vMax > vMin) ? (*v - vMin) / (vMax - vMin) : 0;
-    t = t < 0 ? 0 : t > 1 ? 1 : t;
-    float gx = x0 + 6 + t * (sw - 12);
-    DrawRectRounded(c, gx - 5, y0 + 3, gx + 5, y1 - 3,
-                    st.colors[bs.held ? ZC_SliderGrabActive : ZC_SliderGrab], 3.0f);
-    Vec2 vts = TextSize(c, valText);
-    DrawText(c, x0 + (sw - vts.x) * 0.5f, y0 + (st.frameHeight - vts.y) * 0.5f, st.colors[ZC_Text], valText);
-    // The label was previously drawn and then measured again purely to feed
-    // ItemAdd; its position never depended on its width, so the draw returns it.
     ResolvedFont rf = Prim32ResolveFont(InvalidFontHandle);
-    Vec2 lts = Prim32DrawTextMeasured(c, rf.atlas, x1 + st.itemSpacing.x,
-                                      y0 + (st.frameHeight - rf.atlas->lineHeight) * 0.5f,
-                                      st.colors[ZC_Text], label, lblEnd);
+    Vec2 lts;
+    if (ItemHiddenY(y0 - rf.atlas->lineHeight, y1 + rf.atlas->lineHeight)) {
+        lts = MeasureRun(rf.atlas, label, lblEnd);
+    } else {
+        Col bg = st.colors[bs.held ? ZC_FrameBgActive : bs.hovered ? ZC_FrameBgHovered : ZC_FrameBg];
+        DrawRectRounded(c, x0, y0, x1, y1, bg, st.frameRounding);
+        float t = (vMax > vMin) ? (*v - vMin) / (vMax - vMin) : 0;
+        t = t < 0 ? 0 : t > 1 ? 1 : t;
+        float gx = x0 + 6 + t * (sw - 12);
+        DrawRectRounded(c, gx - 5, y0 + 3, gx + 5, y1 - 3,
+                        st.colors[bs.held ? ZC_SliderGrabActive : ZC_SliderGrab], 3.0f);
+        Vec2 vts = TextSize(c, valText);
+        DrawText(c, x0 + (sw - vts.x) * 0.5f, y0 + (st.frameHeight - vts.y) * 0.5f, st.colors[ZC_Text], valText);
+        // The label's position never depends on its width, so the draw returns it.
+        lts = Prim32DrawTextMeasured(c, rf.atlas, x1 + st.itemSpacing.x,
+                                     y0 + (st.frameHeight - rf.atlas->lineHeight) * 0.5f,
+                                     st.colors[ZC_Text], label, lblEnd);
+    }
     ItemAdd(sw + st.itemSpacing.x + lts.x, st.frameHeight);
     return changed;
 }
 bool SliderFloat(const char* label, float* v, float vMin, float vMax, const char* fmt) {
-    char buf[64]; snprintf(buf, 64, fmt, *v);
+    char buf[64]; Format(buf, 64, fmt, *v);
     return SliderScalar(label, v, vMin, vMax, buf);
 }
 bool SliderInt(const char* label, int* v, int vMin, int vMax) {
     float f = (float)*v;
-    char buf[64]; snprintf(buf, 64, "%d", *v);
+    char buf[64]; Format(buf, 64, "%d", *v);
     bool ch = SliderScalar(label, &f, (float)vMin, (float)vMax, buf);
     if (ch) *v = (int)(f + (f >= 0 ? 0.5f : -0.5f));
     return ch;
@@ -1189,9 +1556,11 @@ void ProgressBar(float frac, Vec2 size) {
     float bh = size.y > 0 ? size.y : st.frameHeight * 0.6f;
     float x0 = w->cursor.x, y0 = w->cursor.y;
     frac = frac < 0 ? 0 : frac > 1 ? 1 : frac;
-    DrawRectRounded(c, x0, y0, x0 + bw, y0 + bh, st.colors[ZC_FrameBg], st.frameRounding);
-    if (frac > 0.001f)
-        DrawRectRounded(c, x0, y0, x0 + bw * frac, y0 + bh, st.colors[ZC_ProgressFill], st.frameRounding);
+    if (!ItemHiddenY(y0, y0 + bh)) {
+        DrawRectRounded(c, x0, y0, x0 + bw, y0 + bh, st.colors[ZC_FrameBg], st.frameRounding);
+        if (frac > 0.001f)
+            DrawRectRounded(c, x0, y0, x0 + bw * frac, y0 + bh, st.colors[ZC_ProgressFill], st.frameRounding);
+    }
     ItemAdd(bw, bh);
 }
 
@@ -1199,7 +1568,8 @@ void Separator() {
     Context* c = g; Window* w = c->curWindow; if (!w) return;
     float x0 = w->pos.x + c->style.windowPadding.x;
     float x1 = w->pos.x + w->size.x - c->style.windowPadding.x;
-    DrawLine(c, x0, w->cursor.y + 3, x1, w->cursor.y + 3, c->style.colors[ZC_Border], 1.0f);
+    if (!ItemHiddenY(w->cursor.y, w->cursor.y + 7))
+        DrawLine(c, x0, w->cursor.y + 3, x1, w->cursor.y + 3, c->style.colors[ZC_Border], 1.0f);
     w->cursor.y += 7;
 }
 

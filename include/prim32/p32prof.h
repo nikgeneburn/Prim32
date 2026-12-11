@@ -24,6 +24,7 @@ namespace p32prof {
 void Begin(const char* name);
 void End();
 void FrameMark();                        // call once per frame, at the very end
+uint64_t FrameIndex();                   // serial of the frame being recorded
 
 struct Scope { Scope(const char* n) { Begin(n); } ~Scope() { End(); } };
 #define P32PROF_CAT2(a,b) a##b
@@ -59,6 +60,28 @@ float FrameAvgMs();
 float FrameMinMs();
 float FrameMaxMs();
 
+struct FramePercentiles {
+    float p50, p90, p99, p999, maxMs;    // milliseconds over the last 1024 recorded frames
+    float low1Fps;                       // 1000 / mean of the slowest 1%
+    int   stutters, frames;
+};
+FramePercentiles GetFramePercentiles();
+
+static const int kMaxFrameScopes = 48;
+struct FrameScope { const char* name; int depth; float selfMs, totalMs; };
+struct FrameRecord {
+    uint64_t   frameIndex;
+    float      timeSec, frameMs, gpuMs;  // gpuMs < 0 until matching timestamps arrive
+    int        scopeCount;
+    FrameScope scopes[kMaxFrameScopes];  // depth-first, including collapsed nodes
+};
+int   GetWorstFrames(const FrameRecord** out); // eight slowest since reset, descending
+void  ResetWorstFrames();                // also clears hitch count
+void  SetHitchThreshold(float thresholdMs); // <= 0: auto after 60 frames of history
+float GetHitchThreshold();
+void  SetHitchLog(const char* path);     // append; nullptr/"" disables
+int   HitchCount();
+
 // -------------------------------------------------------- process metrics
 struct ProcStats {
     float    cpuTotalPct, cpuCorePct;    // % of all cores / % of one core
@@ -88,6 +111,8 @@ struct GpuProcess {
     bool     isSelf;
 };
 void             SampleProcess();        // call every frame; sampled asynchronously at ~2 Hz
+void             SetGpuSampling(bool enabled); // PDH + process snapshot; cheap stats stay active
+bool             GetGpuSampling();
 // Leak detector: linear drift of private bytes / VRAM over the sample ring.
 struct MemDrift {
     float ramMBperMin, vramMBperMin, spanSec;
@@ -102,10 +127,20 @@ const GpuSystemStats& GetGpuSystemStats();
 int                   GetGpuProcesses(const GpuProcess** out);  // top consumers, util desc
 
 // ------------------------------------------------- pushed by the backend
-struct GpuZone { const char* name; float ms; int depth; };
+struct GpuZone {
+    const char* name;
+    float       ms;
+    int         depth;
+    uint64_t    pixels;   // pixel-shader invocations in the zone, INCLUDING pixels the shader then discards; 0 = not measured
+    uint32_t    prims;    // primitives submitted in the zone; 0 = unknown
+};
 void        SetGpuZones(const GpuZone* zones, int count);
+void        SetGpuZonesForFrame(uint64_t frameIndex, const GpuZone* zones, int count);
 int         GetGpuZones(const GpuZone** out);
-struct ZoneStats { float avgMs, minMs, maxMs; };
+// width*height of the UI target, pushed by the backend each Render.
+void        SetDisplayPixels(uint64_t pixels);
+uint64_t    GetDisplayPixels();
+struct ZoneStats { float avgMs, minMs, maxMs; double avgPixels; double avgPrims; };
 bool        GetGpuZoneWindow(const char* name, ZoneStats* out);  // window stats
 // Sum of root-level GPU timestamp zones (Clear + UI pass, etc.). This is the
 // real work; PDH process % is an OS estimate and often higher with vsync/downclocks.

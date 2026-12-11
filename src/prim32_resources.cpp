@@ -67,6 +67,7 @@ struct ImageRes {
     uint32_t texSlot;
     int      w, h;
     uint64_t bytes;        // estimated GPU memory
+    uint32_t shared;       // index into s_shared: the texture this handle holds a reference on
     char     name[48];     // debug name / path tail
 };
 struct FontRes {
@@ -76,11 +77,27 @@ struct FontRes {
     uint32_t   texSlot;     // first page slot (info only; glyphs carry their own)
     FontAtlas* atlas;       // canonical — the cache mutates it, so never copy
     uint64_t   bytes;
+    wchar_t*   privateFile; // font file registered with GDI for this process (LoadFontFromFile)
     char       name[48];
+};
+
+// Identical images share one GPU texture. Handles stay distinct (their own
+// generation, their own DestroyImage); the texture lives until the last one is
+// destroyed. Identity is the decoded content, so the same picture loaded from a
+// file, from memory and from raw pixels is still one texture. Images are
+// immutable, which is what makes this invisible to callers.
+struct SharedTex {
+    uint32_t refs;          // 0 = free entry
+    uint32_t slot;
+    int      w, h;
+    uint64_t content[2];    // 128-bit hash of the RGBA pixels (they are not kept, so nothing to memcmp)
+    uint64_t source[2][2];  // hashes of where it came from (file identity / encoded bytes): skip the decode
+    uint32_t sources;
 };
 
 static ImageRes s_images[MAX_IMAGES];   // index 0 reserved (invalid)
 static FontRes  s_fonts[MAX_FONTS];    // index 0 reserved; 1 = built-in font
+static SharedTex s_shared[MAX_IMAGES];
 static uint32_t s_imageHigh = 1, s_fontHigh = 1;
 
 static uint32_t RegAllocImage() {
@@ -122,7 +139,9 @@ Vec2 GetImageSize(ImageHandle h) {
 ResourceStats GetResourceStats() {
     ResourceStats st = {};
     for (uint32_t i = 1; i < MAX_IMAGES; i++)
-        if (s_images[i].used) { st.images++; st.textureBytes += s_images[i].bytes; }
+        if (s_images[i].used) st.images++;
+    for (uint32_t i = 0; i < MAX_IMAGES; i++)          // each shared texture once
+        if (s_shared[i].refs) st.textureBytes += (uint64_t)s_shared[i].w * s_shared[i].h * 4;
     for (uint32_t i = 1; i < MAX_FONTS; i++)
         if (s_fonts[i].used) {
             st.fonts++;
@@ -268,18 +287,27 @@ bool Prim32RasterGlyphGDI(FontAtlas* fa, uint32_t cp, GlyphBitmap* out) {
     if (!dc) return false;
     const MAT2 mat = { {0,1},{0,0},{0,0},{0,1} };
     GLYPHMETRICS gm = {};
-    DWORD sz = GetGlyphOutlineW(dc, (UINT)cp, GGO_GRAY8_BITMAP, &gm, 0, nullptr, &mat);
-    if (sz == GDI_ERROR) return false;
+    // One call when the bitmap fits the scratch (it nearly always does): asking
+    // for the size first makes GDI rasterize every glyph twice.
+    uint8_t* raw = Scratch(&s_ggoBuf, &s_ggoCap, 16384);
+    if (!raw) return false;
+    DWORD sz = GetGlyphOutlineW(dc, (UINT)cp, GGO_GRAY8_BITMAP, &gm, (DWORD)s_ggoCap, raw, &mat);
+    if (sz == GDI_ERROR) {                             // too big for the scratch, or no such glyph
+        sz = GetGlyphOutlineW(dc, (UINT)cp, GGO_GRAY8_BITMAP, &gm, 0, nullptr, &mat);
+        if (sz == GDI_ERROR) return false;
+        if (sz) {
+            raw = Scratch(&s_ggoBuf, &s_ggoCap, sz);
+            if (!raw) return false;
+            GLYPHMETRICS gm2;
+            if (GetGlyphOutlineW(dc, (UINT)cp, GGO_GRAY8_BITMAP, &gm2, sz, raw, &mat) == GDI_ERROR) return false;
+        }
+    }
     const int w = (int)gm.gmBlackBoxX, h = (int)gm.gmBlackBoxY;
     out->advance  = (float)gm.gmCellIncX;              // already whole pixels
     out->bearingX = gm.gmptGlyphOrigin.x;
     out->bearingY = gm.gmptGlyphOrigin.y;
     out->w = 0; out->h = 0; out->pixels = nullptr; out->pitch = 0;
     if (!sz || w <= 0 || h <= 0) return true;          // advance-only (space etc.)
-    uint8_t* raw = Scratch(&s_ggoBuf, &s_ggoCap, sz);
-    if (!raw) return false;
-    GLYPHMETRICS gm2;
-    if (GetGlyphOutlineW(dc, (UINT)cp, GGO_GRAY8_BITMAP, &gm2, sz, raw, &mat) == GDI_ERROR) return false;
     const int pitch = (w + 3) & ~3;                    // GGO rows are DWORD aligned
     uint8_t* a8 = Scratch(&s_a8Buf, &s_a8Cap, (size_t)w * h);
     if (!a8) return false;
@@ -591,24 +619,64 @@ FontHandle LoadFontFromMemory(const void* data, size_t size, float sizePixels, i
 
 FontHandle LoadFontFromFile(const char* path, float sizePixels) {
     s_lastErr[0] = 0;
-    FILE* fp = fopen(path, "rb");
-    if (!fp) { SetErr("LoadFontFromFile: cannot open '%s'", path); return InvalidFontHandle; }
-    fseek(fp, 0, SEEK_END);
-    long n = ftell(fp);
-    fseek(fp, 0, SEEK_SET);
-    if (n <= 0) { fclose(fp); SetErr("LoadFontFromFile: empty file '%s'", path); return InvalidFontHandle; }
-    void* buf = malloc((size_t)n);
-    size_t rd = fread(buf, 1, (size_t)n, fp);
-    fclose(fp);
-    if (rd != (size_t)n) { free(buf); SetErr("LoadFontFromFile: read failed '%s'", path); return InvalidFontHandle; }
-    FontHandle h = LoadFontFromMemory(buf, (size_t)n, sizePixels);
-    free(buf);
-    if (h != InvalidFontHandle) {
-        FontRes& f = s_fonts[h.index];
-        char full[64]; snprintf(full, sizeof(full), "%s", f.name);
-        CopyNameTail(f.name, sizeof(f.name), path);
-        (void)full;
+    if (!path || !*path) { SetErr("LoadFontFromFile: empty path"); return InvalidFontHandle; }
+    wchar_t wpath[512];
+    if (!MultiByteToWideChar(CP_UTF8, 0, path, -1, wpath, 512)) { SetErr("LoadFontFromFile: bad path '%s'", path); return InvalidFontHandle; }
+    // Map the file instead of reading it: a CJK collection is 20 MB, and only
+    // the name table (GDI path) is ever touched from here.
+    HANDLE file = CreateFileW(wpath, GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file == INVALID_HANDLE_VALUE) { SetErr("LoadFontFromFile: cannot open '%s'", path); return InvalidFontHandle; }
+    LARGE_INTEGER size = {};
+    HANDLE mapping = nullptr;
+    const void* data = nullptr;
+    if (GetFileSizeEx(file, &size) && size.QuadPart > 0 && size.QuadPart < 0x7FFFFFFF &&
+        (mapping = CreateFileMappingW(file, nullptr, PAGE_READONLY, 0, 0, nullptr)) != nullptr)
+        data = MapViewOfFile(mapping, FILE_MAP_READ, 0, 0, 0);
+    FontHandle h = InvalidFontHandle;
+    if (!data) {
+        SetErr(size.QuadPart > 0 ? "LoadFontFromFile: read failed '%s'" : "LoadFontFromFile: empty file '%s'", path);
+    } else {
+#ifdef PRIM32_HAS_FREETYPE
+        h = LoadFontFromMemory(data, (size_t)size.QuadPart, sizePixels);   // FreeType copies what it needs
+#else
+        // GDI can register the file itself, private to this process, instead of
+        // being handed a second in-memory copy of every byte.
+        wchar_t family[64];
+        if (sizePixels < 4 || sizePixels > 256) SetErr("LoadFontFromFile: bad size %.1f px", sizePixels);
+        else if (!s_hooks) SetErr("LoadFontFromFile: backend not initialized");
+        else if (!TtfFamilyName((const uint8_t*)data, (size_t)size.QuadPart, family))
+            SetErr("LoadFontFromFile: could not parse font family name (not a TTF/OTF/TTC?)");
+        else if (!AddFontResourceExW(wpath, FR_PRIVATE, nullptr))
+            h = LoadFontFromMemory(data, (size_t)size.QuadPart, sizePixels);   // e.g. a path GDI cannot reach
+        else {
+            FontAtlas* atlas = (FontAtlas*)calloc(1, sizeof(FontAtlas));
+            const size_t pathBytes = (wcslen(wpath) + 1) * sizeof(wchar_t);
+            wchar_t* keep = (wchar_t*)malloc(pathBytes);
+            const uint32_t idx = atlas && keep ? RegAllocFont() : 0;
+            if (idx && Prim32FontInitGDI(atlas, nullptr, 0, family, sizePixels, 400, true)) {
+                Prim32PrewarmAscii(atlas);          // basic Latin never rasterizes mid-frame
+                memcpy(keep, wpath, pathBytes);
+                FontRes& f = s_fonts[idx];
+                uint32_t gen = f.gen + 1; if (!gen) gen = 1;
+                f = {};
+                f.gen = gen; f.used = true; f.ownsAtlas = true;
+                f.texSlot = atlas->pageSlot;
+                f.atlas = atlas;
+                f.bytes = (uint64_t)atlas->pageW * atlas->pageH * atlas->pageCount;
+                f.privateFile = keep;
+                h = { idx, f.gen };
+            } else {
+                SetErr(idx ? "LoadFontFromFile: GDI could not load the face" : "LoadFontFromFile: font table full or out of memory");
+                free(atlas); free(keep);
+                RemoveFontResourceExW(wpath, FR_PRIVATE, nullptr);
+            }
+        }
+#endif
     }
+    if (data) UnmapViewOfFile(data);
+    if (mapping) CloseHandle(mapping);
+    CloseHandle(file);
+    if (h != InvalidFontHandle) CopyNameTail(s_fonts[h.index].name, sizeof(s_fonts[h.index].name), path);
     return h;
 }
 
@@ -620,6 +688,11 @@ void DestroyFont(FontHandle h) {
         for (int p = 0; p < r->atlas->pageCount; p++)
             s_hooks->destroyTexture(r->atlas->pageSlots[p]);   // fence-deferred
     if (r->ownsAtlas && r->atlas) { Prim32FreeFontAtlas(r->atlas); free(r->atlas); }
+    if (r->privateFile) {                               // after the HFONT that used it is gone
+        RemoveFontResourceExW(r->privateFile, FR_PRIVATE, nullptr);
+        free(r->privateFile);
+        r->privateFile = nullptr;
+    }
     r->atlas = nullptr;
     r->used = false;
     r->gen++; if (!r->gen) r->gen = 1;                  // stale handles now invalid
@@ -693,39 +766,115 @@ static uint8_t* DecodeImageWIC(const char* path, const void* data, size_t size, 
 }
 
 // ------------------------------------------------------------- image loading
-static ImageHandle RegisterDecoded(uint8_t* pixels, int w, int h, const char* debugName) {
-    if (!s_hooks) { free(pixels); SetErr("LoadImage: backend not initialized"); return InvalidImageHandle; }
-    uint32_t slot = s_hooks->createTexture(pixels, w, h, 1, debugName);
-    free(pixels);                                        // uploaded; CPU copy gone
-    if (slot == 0xFFFFFFFFu) { SetErr("LoadImage: GPU texture creation failed (%dx%d)", w, h); return InvalidImageHandle; }
+// Two independent 64-bit mixes over the same bytes, eight at a time.
+static void Hash128(const void* data, size_t n, uint64_t seed, uint64_t out[2]) {
+    const uint8_t* p = (const uint8_t*)data;
+    uint64_t a = 0x9E3779B97F4A7C15ull ^ seed, b = 0xC2B2AE3D27D4EB4Full + n + (seed << 1);
+    for (; n >= 8; n -= 8, p += 8) {
+        uint64_t v; memcpy(&v, p, 8);
+        a = (a ^ v) * 0xFF51AFD7ED558CCDull; a ^= a >> 29;
+        b = (b + v) * 0xC4CEB9FE1A85EC53ull; b = (b << 31) | (b >> 33);
+    }
+    uint64_t v = 0; memcpy(&v, p, n);
+    a = (a ^ v) * 0xFF51AFD7ED558CCDull; a ^= a >> 33;
+    b = (b + v) * 0xC4CEB9FE1A85EC53ull; b ^= b >> 31;
+    out[0] = a * 0x9E3779B97F4A7C15ull + b; out[1] = (b ^ (a >> 17)) * 0xD6E8FEB86659FD93ull + a;
+    if (!(out[0] | out[1])) out[0] = 1;                 // all-zero means "no key"
+}
+
+static SharedTex* FindBySource(const uint64_t key[2]) {
+    for (uint32_t i = 0; i < MAX_IMAGES; i++) {
+        SharedTex& s = s_shared[i];
+        for (uint32_t k = 0; s.refs && k < s.sources; k++)
+            if (s.source[k][0] == key[0] && s.source[k][1] == key[1]) return &s;
+    }
+    return nullptr;
+}
+
+// A new handle on a shared texture.
+static ImageHandle AddImageRef(SharedTex* s, const char* debugName) {
     uint32_t idx = RegAllocImage();
-    if (!idx) { s_hooks->destroyTexture(slot); SetErr("LoadImage: image table full (%u)", MAX_IMAGES); return InvalidImageHandle; }
+    if (!idx) { SetErr("LoadImage: image table full (%u)", MAX_IMAGES); return InvalidImageHandle; }
     ImageRes& r = s_images[idx];
     uint32_t gen = r.gen + 1; if (!gen) gen = 1;
     r = {};
     r.gen = gen; r.used = true;
-    r.texSlot = slot; r.w = w; r.h = h;
-    r.bytes = (uint64_t)w * h * 4;
+    r.texSlot = s->slot; r.w = s->w; r.h = s->h;
+    r.bytes = (uint64_t)s->w * s->h * 4;
+    r.shared = (uint32_t)(s - s_shared);
     CopyNameTail(r.name, sizeof(r.name), debugName);
+    s->refs++;
     return { idx, r.gen };
+}
+
+// Borrows pixels for hashing and synchronous upload staging; never retains them.
+// Remember the optional source so the same file or blob can skip its next decode.
+static ImageHandle RegisterDecoded(const void* pixels, int w, int h, const char* debugName, const uint64_t* source) {
+    if (!s_hooks) { SetErr("LoadImage: backend not initialized"); return InvalidImageHandle; }
+    uint64_t content[2];
+    Hash128(pixels, (size_t)w * h * 4, ((uint64_t)(uint32_t)w << 32) | (uint32_t)h, content);
+    SharedTex* s = nullptr, *spare = nullptr;
+    for (uint32_t i = 0; i < MAX_IMAGES && !s; i++) {
+        SharedTex& e = s_shared[i];
+        if (!e.refs) { if (!spare) spare = &e; continue; }
+        if (e.w == w && e.h == h && e.content[0] == content[0] && e.content[1] == content[1]) s = &e;
+    }
+    if (!s) {
+        if (!spare) { SetErr("LoadImage: image table full (%u)", MAX_IMAGES); return InvalidImageHandle; }
+        uint32_t slot = s_hooks->createTexture(pixels, w, h, 1, debugName);
+        if (slot == 0xFFFFFFFFu) { SetErr("LoadImage: GPU texture creation failed (%dx%d)", w, h); return InvalidImageHandle; }
+        s = spare;
+        *s = {};
+        s->slot = slot; s->w = w; s->h = h;
+        s->content[0] = content[0]; s->content[1] = content[1];
+    }
+    ImageHandle handle = AddImageRef(s, debugName);
+    if (handle == InvalidImageHandle) {
+        if (!s->refs) { s_hooks->destroyTexture(s->slot); *s = {}; }
+        return handle;
+    }
+    if (source && s->sources < 2) { s->source[s->sources][0] = source[0]; s->source[s->sources][1] = source[1]; s->sources++; }
+    return handle;
 }
 
 ImageHandle LoadImageFromFile(const char* path) {
     s_lastErr[0] = 0;
     if (!path || !*path) { SetErr("LoadImageFromFile: empty path"); return InvalidImageHandle; }
+    // Same path, size and write time as an image that is still loaded: it is
+    // that image. No read, no decode.
+    uint64_t source[2] = {};
+    wchar_t wpath[512];
+    WIN32_FILE_ATTRIBUTE_DATA info;
+    if (MultiByteToWideChar(CP_UTF8, 0, path, -1, wpath, 512) && GetFileAttributesExW(wpath, GetFileExInfoStandard, &info)) {
+        const uint64_t id[3] = { ((uint64_t)info.nFileSizeHigh << 32) | info.nFileSizeLow,
+                                 ((uint64_t)info.ftLastWriteTime.dwHighDateTime << 32) | info.ftLastWriteTime.dwLowDateTime, 0x46494C45ull };
+        uint64_t meta[2];
+        Hash128(id, sizeof(id), 1, meta);
+        Hash128(path, strlen(path), meta[0] ^ meta[1], source);
+        if (s_hooks)
+            if (SharedTex* s = FindBySource(source)) return AddImageRef(s, path);
+    }
     int w = 0, h = 0;
     uint8_t* px = DecodeImageWIC(path, nullptr, 0, &w, &h);
     if (!px) return InvalidImageHandle;
-    return RegisterDecoded(px, w, h, path);
+    ImageHandle handle = RegisterDecoded(px, w, h, path, (source[0] | source[1]) ? source : nullptr);
+    free(px);
+    return handle;
 }
 
 ImageHandle LoadImageFromMemory(const void* data, size_t size) {
     s_lastErr[0] = 0;
     if (!data || size < 8) { SetErr("LoadImageFromMemory: empty/short data"); return InvalidImageHandle; }
+    uint64_t source[2];
+    Hash128(data, size, 0x4D454Dull, source);
+    if (s_hooks)
+        if (SharedTex* s = FindBySource(source)) return AddImageRef(s, "(memory image)");
     int w = 0, h = 0;
     uint8_t* px = DecodeImageWIC(nullptr, data, size, &w, &h);
     if (!px) return InvalidImageHandle;
-    return RegisterDecoded(px, w, h, "(memory image)");
+    ImageHandle handle = RegisterDecoded(px, w, h, "(memory image)", source);
+    free(px);
+    return handle;
 }
 
 ImageHandle LoadImageFromRgba(const void* pixels, int width, int height) {
@@ -734,20 +883,17 @@ ImageHandle LoadImageFromRgba(const void* pixels, int width, int height) {
         SetErr("LoadImageFromRgba: invalid dimensions (%dx%d)", width, height);
         return InvalidImageHandle;
     }
-    const size_t bytes = (size_t)width * (size_t)height * 4;
-    uint8_t* copy = (uint8_t*)malloc(bytes);
-    if (!copy) {
-        SetErr("LoadImageFromRgba: out of memory");
-        return InvalidImageHandle;
-    }
-    memcpy(copy, pixels, bytes);
-    return RegisterDecoded(copy, width, height, "(rgba image)");
+    return RegisterDecoded(pixels, width, height, "(rgba image)", nullptr);
 }
 
 void DestroyImage(ImageHandle h) {
     ImageRes* r = RegGetImage(h);
     if (!r) return;
-    if (s_hooks) s_hooks->destroyTexture(r->texSlot);
+    SharedTex& s = s_shared[r->shared];
+    if (s.refs && !--s.refs) {                           // last handle on this texture
+        if (s_hooks) s_hooks->destroyTexture(s.slot);
+        s = {};
+    }
     r->used = false;
     r->gen++; if (!r->gen) r->gen = 1;
 }
@@ -755,6 +901,7 @@ void DestroyImage(ImageHandle h) {
 // ------------------------------------------------------- DrawList image draws
 static void EmitImage(Context* c, uint32_t slot, float x0, float y0, float x1, float y1,
                       Vec2 uv0, Vec2 uv1, Col tint) {
+    if (c->primCount == c->primCap) ReservePrims(c, 1);
     Prim* p = AddPrims(c, 1); if (!p) return;
     p->x0 = x0; p->y0 = y0; p->x1 = x1; p->y1 = y1;
     p->uv0 = PackUV(uv0.x, uv0.y); p->uv1 = PackUV(uv1.x, uv1.y);

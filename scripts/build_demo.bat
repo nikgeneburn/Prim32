@@ -42,6 +42,10 @@ if errorlevel 1 (
 :have_cl
 if not exist "%OBJ%" mkdir "%OBJ%"
 
+rem Recompiles the shader bytecode header only when the HLSL changed.
+powershell -NoProfile -ExecutionPolicy Bypass -File "%ROOT%\scripts\build_shaders.ps1"
+if errorlevel 1 exit /b 1
+
 rem /utf-8: the sources are UTF-8. Without it MSVC reads them as CP1252, which
 rem mangles wide literals (the window title's em dash became "a??"). Narrow
 rem literals stay UTF-8 bytes either way, which is what Prim32's text API wants.
@@ -57,7 +61,7 @@ cl /nologo /std:c++17 /O2 /Oi /Ot /GL /fp:fast /utf-8 /EHs-c- /GR- /DNDEBUG /DUN
    "%ROOT%\src\profiler\p32prof_ui.cpp" ^
    "%ROOT%\examples\d3d12_demo\main.cpp" ^
    /Fo"%OBJ%\\" /Fe"%OUT%\Prim32Demo.exe" ^
-   /link /LTCG /SUBSYSTEM:WINDOWS d3d12.lib dxgi.lib d3dcompiler.lib user32.lib gdi32.lib psapi.lib ole32.lib windowscodecs.lib shell32.lib
+   /link /LTCG /SUBSYSTEM:WINDOWS d3d12.lib dxgi.lib user32.lib gdi32.lib psapi.lib ole32.lib windowscodecs.lib shell32.lib
 
 set "RESULT=%ERRORLEVEL%"
 if "%RESULT%"=="0" (

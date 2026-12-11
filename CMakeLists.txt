@@ -47,6 +47,7 @@ target_include_directories(prim32
         $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
         $<INSTALL_INTERFACE:include>
     PRIVATE
+        ${CMAKE_CURRENT_BINARY_DIR}/generated
         ${CMAKE_CURRENT_SOURCE_DIR}/src
 )
 target_compile_definitions(prim32 PRIVATE UNICODE _UNICODE)
@@ -59,13 +60,26 @@ target_link_libraries(prim32
     PUBLIC
         d3d12
         dxgi
-        d3dcompiler
         gdi32
         user32
         psapi
         ole32
         windowscodecs
 )
+
+# Clean may delete build outputs. Keep the distributed bytecode as an input so
+# clean/rebuild still works without fxc, and compile against the build-tree copy.
+set(shader_header ${CMAKE_CURRENT_BINARY_DIR}/generated/backends/prim32_shaders_gen.h)
+add_custom_command(
+    OUTPUT ${shader_header}
+    COMMAND ${CMAKE_COMMAND} -E make_directory ${CMAKE_CURRENT_BINARY_DIR}/generated/backends
+    COMMAND powershell -NoProfile -ExecutionPolicy Bypass
+            -File ${CMAKE_CURRENT_SOURCE_DIR}/scripts/build_shaders.ps1 -OutputHeader ${shader_header}
+    DEPENDS scripts/build_shaders.ps1 src/backends/prim32_shaders.hlsl src/backends/prim32_shaders_gen.h
+    COMMENT "Preparing Prim32 shader bytecode"
+    VERBATIM
+)
+target_sources(prim32 PRIVATE ${shader_header})
 
 if(MSVC)
     target_compile_options(prim32 PRIVATE /O2 /Oi /fp:fast /EHs-c- /GR-)

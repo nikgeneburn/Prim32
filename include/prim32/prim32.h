@@ -59,9 +59,11 @@ enum PrimType : uint32_t {
     PRIM_LINE          = 6,  // capsule x0y0->x1y1        (pb=thickness)
     PRIM_IMAGE         = 7,  // rgba texture * color      (uv0/uv1 = uvs, tex=slot)
     PRIM_SHADOW        = 8,  // rounded-box gaussian falloff (pa=radius, pb=softness)
+    PRIM_IMAGE_PREMUL  = 9,  // premultiplied RGBA texture (rasterized layer)
 };
 
-// meta word: [0:4]=type  [4:16]=clip index (4096)  [16:24]=texture slot  [24:32]=reserved
+// meta word: [0:4]=type  [4:16]=clip index (4096)  [16:24]=texture slot
+//            [24:27]=quad part (PRIM_RECT_STROKE only, see DrawRectStroke)  [27:32]=reserved
 struct Prim {
     float    x0, y0, x1, y1;   // dest rect in pixels (line: the two endpoints)
     uint32_t uv0, uv1;         // textured: unorm16x2 uv min/max
@@ -101,6 +103,9 @@ struct TextOptions {
 
 static inline uint32_t PackMeta(uint32_t type, uint32_t clip, uint32_t tex) {
     return type | (clip << 4) | (tex << 16);
+}
+static inline uint32_t PackMetaPart(uint32_t type, uint32_t clip, uint32_t tex, uint32_t part) {
+    return type | (clip << 4) | (tex << 16) | (part << 24);
 }
 // fast f32->f16 (values are small positive pixel counts; no inf/nan handling needed)
 static inline uint32_t F16(float f) {
@@ -233,19 +238,28 @@ struct Window {
     int      z;                  // draw order, higher = on top
     uint32_t lastFrame;
     bool     inUse;
+    // Set while the window is built; EndFrame uses them to decide whether an
+    // opaque window above can hide this one completely.
+    bool     shadowDrawn;        // footprint extends past the rect by the soft shadow
+    bool     escapesRect;        // a title or a non-intersecting clip can draw outside the rect
+    float    opaqueInset;        // > 0: the background is opaque inside the rect shrunk by this
 };
 
 // ------------------------------------------------------------------- layers
 // Draw order: BACKGROUND items -> windows (z-sorted) -> FOREGROUND items.
 enum LayerId : uint8_t { LAYER_BACKGROUND = 0, LAYER_FOREGROUND = 1 };
 
-// A cached layer is a retained block of primitives. Record once with
-// BeginCache/EndCache (any draw API, layer-local coordinates), then
-// DrawCached() every frame: zero CPU emit, zero streaming — the backend
-// keeps the prims in a VRAM buffer and re-uploads only when the version
-// changes. Moving a cached layer is free: the offset is a root constant.
+enum CacheFlags : uint32_t {
+    CACHE_NONE      = 0,
+    CACHE_RASTERIZE = 1u << 0,  // composite one textured quad, snapped to whole pixels
+};
+
+// Record in layer-local coordinates with BeginCache/EndCache. By default the
+// GPU retains the prims; CACHE_RASTERIZE flattens them once per version. CPU
+// staging is reserved for the lifetime of the layer, committed by BeginCache,
+// trimmed by EndCache and decommitted once the backend has copied the version.
 struct CachedLayer {
-    Prim*     prims;          // CPU staging (authoritative copy)
+    Prim*     prims;          // writable during recording; not a persistent CPU copy
     uint32_t  primCount, primCap;
     ClipRect  clips[16];      // layer-local clip rects captured at bake
     uint32_t  clipCount;
@@ -253,6 +267,8 @@ struct CachedLayer {
     uint32_t  version;        // bumped by EndCache -> backend re-uploads
     const char* name;         // for GPU zones
     bool      recording;
+    uint32_t  flags;          // CacheFlags; re-record after changing
+    ClipRect  bounds;         // clipped, layer-local AABB for rasterization
 };
 
 // ------------------------------------------------------------------ draw data
@@ -267,6 +283,7 @@ struct DrawData {
     DrawRange ranges[160];
     uint32_t  rangeCount;
     uint32_t  totalPrims;
+    uint32_t  reservedPrims;   // most room the frame asked for (>= totalPrims): sizes the next frame's buffer
     uint32_t  clipCount;
     Vec2      displaySize;
 };
@@ -327,6 +344,7 @@ struct DrawList {
 struct Context {
     // ---- frame memory (points into the backend's mapped GPU upload buffer)
     Prim*     prims;      uint32_t primCount, primCap;
+    uint32_t  primPeak;   // highest primCount + reservation this frame
     ClipRect* clips;      uint32_t clipCount, clipCap;
     uint32_t  curClip;
     bool      overflow;
@@ -356,7 +374,7 @@ struct Context {
     // ---- layers / cache recording
     LayerId      curLayer;
     CachedLayer* recLayer;
-    Prim*        savePrims;  uint32_t savePrimCount, savePrimCap;
+    Prim*        savePrims;  uint32_t savePrimCount, savePrimCap, savePrimPeak;
     ClipRect*    saveClips;  uint32_t saveClipCount, saveClipCap, saveCurClip;
     int          saveClipStackTop;
 
@@ -396,9 +414,25 @@ PRIM32_API Stats     GetStats();
 // ============================================================== immediate draw
 // The hot path. These compile to ~a dozen instructions each: pack fields and
 // do one 32-byte store into write-combined GPU memory. NEVER read *p back.
+// Pointers already returned stay valid for the frame; c->prims itself moves
+// when the frame outgrows its buffer, so index from it only at emit time.
+//
+// AddPrims never grows the buffer itself: a call in it, even on the path that
+// is never taken, cost every emitter it is inlined into 35-45% (text 0.23 ->
+// 0.32 ms per 95K glyphs). Room is made at the places that can afford a call
+// instead: window and widget layout request headroom, and text reserves for
+// its own glyphs. Reserve before a batch of inline draws; these draws do not
+// grow the buffer. Excess primitives are dropped and Stats::overflow is set.
+PRIM32_API bool GrowFrame(Context* c, uint32_t n);   // ReservePrims' cold path: a larger frame buffer from the backend
+static inline bool ReservePrims(Context* c, uint32_t n) {
+    const uint64_t need = (uint64_t)c->primCount + n;
+    // The backend sizes the next frame from the peak, so it need not grow again.
+    if (need > c->primPeak) c->primPeak = need > 0xFFFFFFFFull ? 0xFFFFFFFFu : (uint32_t)need;
+    return need <= c->primCap || GrowFrame(c, n);
+}
 static inline Prim* AddPrims(Context* c, uint32_t n) {
     uint32_t i = c->primCount;
-    if (i + n > c->primCap) { c->overflow = true; return nullptr; }
+    if (n > c->primCap - i) { c->overflow = true; return nullptr; }
     c->primCount = i + n;
     return c->prims + i;
 }
@@ -415,12 +449,27 @@ static inline void DrawRectRounded(Context* c, float x0, float y0, float x1, flo
     p->uv0 = PackF16x2(radius, 0.0f); p->uv1 = gradBottom; p->color = col;
     p->meta = PackMeta(PRIM_RECT_ROUNDED, c->curClip, 0);
 }
+// A border only touches the edge of its rectangle, but one quad over the whole
+// rect runs the pixel shader on every interior pixel just to discard it: a
+// 720x860 window shaded 619,000 pixels to draw about 3,000. When the interior
+// is worth skipping, the same stroke is emitted as four prims that differ only
+// in the part field; the vertex shader shrinks each quad to one edge strip
+// (top, bottom, left, right). Geometry fields are identical in all four, so the
+// pixel shader computes exactly what it did for the single quad.
 static inline void DrawRectStroke(Context* c, float x0, float y0, float x1, float y1,
                                   Col col, float radius, float thickness) {
-    Prim* p = AddPrims(c, 1); if (!p) return;
-    p->x0 = x0; p->y0 = y0; p->x1 = x1; p->y1 = y1;
-    p->uv0 = PackF16x2(radius, thickness); p->uv1 = 0; p->color = col;
-    p->meta = PackMeta(PRIM_RECT_STROKE, c->curClip, 0);
+    const float hw = (x1 - x0) * 0.5f, hh = (y1 - y0) * 0.5f;
+    float r = radius < hw ? radius : hw; if (r > hh) r = hh;
+    const float inset = (r > thickness ? r : thickness) + 1.0f;
+    const float holeW = (x1 - x0) - 2.0f * (thickness + 1.0f), holeH = (y1 - y0) - 2.0f * inset;
+    const uint32_t n = (holeW > 0.0f && holeH > 0.0f && holeW * holeH >= 1024.0f) ? 4u : 1u;
+    Prim* p = AddPrims(c, n); if (!p) return;
+    const uint32_t uv0 = PackF16x2(radius, thickness);
+    for (uint32_t part = n == 4u ? 1u : 0u, end = part + n; part < end; part++, p++) {
+        p->x0 = x0; p->y0 = y0; p->x1 = x1; p->y1 = y1;
+        p->uv0 = uv0; p->uv1 = 0; p->color = col;
+        p->meta = PackMetaPart(PRIM_RECT_STROKE, c->curClip, 0, part);
+    }
 }
 static inline void DrawCircle(Context* c, float cx, float cy, float r, Col col, Col gradBottom = 0) {
     Prim* p = AddPrims(c, 1); if (!p) return;
@@ -497,7 +546,7 @@ PRIM32_API void  BeginLayer(LayerId layer);   // FOREGROUND draws above everythi
 PRIM32_API void  EndLayer();                  // back to BACKGROUND
 
 // ---- cached (retained) layers
-PRIM32_API CachedLayer* CreateCachedLayer(uint32_t maxPrims, const char* name);
+PRIM32_API CachedLayer* CreateCachedLayer(uint32_t maxPrims, const char* name, uint32_t flags = CACHE_NONE);
 PRIM32_API void  DestroyCachedLayer(CachedLayer* layer);
 PRIM32_API void  BeginCache(CachedLayer* layer);  // redirect all draws into the layer
 PRIM32_API void  EndCache();                      // bump version (re-upload once)
@@ -537,6 +586,24 @@ PRIM32_API void  SameLine(float spacing = -1.0f);
 PRIM32_API void  Spacing();
 PRIM32_API bool  InvisibleButton(const char* id, Vec2 size);
 PRIM32_API void  Dummy(Vec2 size);
+
+// Rows that are entirely outside the current clip rect are skipped by the
+// widgets themselves (layout is unchanged, nothing is emitted). A list clipper
+// goes further and lets the application skip building hidden rows at all:
+//   int first, last;
+//   if (BeginListClip(rowCount, 0, &first, &last))
+//       for (int i = first; i < last; i++) TextF("row %d", i);
+//   EndListClip();
+// rowHeight 0 = one line of the current font. Rows must all be that height.
+// Only visible rows contribute to the content width. Not nestable.
+PRIM32_API bool  BeginListClip(int rowCount, float rowHeight, int* first, int* last);
+PRIM32_API void  EndListClip();
+
+// snprintf-compatible formatting with a fast path for the specs UI text is made
+// of (%d %i %u %lld %llu %s %c %% and %f with a precision, with optional '0'/'+'
+// flags and a width). Anything else takes vsnprintf, so output is always what
+// snprintf would produce. Returns the length written (truncated to cap - 1).
+PRIM32_API int   Format(char* out, size_t cap, const char* fmt, ...);
 
 PRIM32_API bool  IsItemHovered();
 PRIM32_API bool  IsItemActive();

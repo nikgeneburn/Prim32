@@ -17,6 +17,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <algorithm>
+#include <atomic>
 #if defined(_MSC_VER)
 #include <intrin.h>
 static inline uint64_t Tsc() { return __rdtsc(); }
@@ -56,6 +58,18 @@ static uint64_t s_tsc0, s_qpc0, s_lastFrameQpc, s_lastFrameTsc;
 static double  s_qpf = 0, s_ticksPerMs = 0;
 static float   s_hist[HISTORY]; static int s_histN = 0, s_histHead = 0;
 static float   s_fps = 0, s_avgMs = 0; static double s_fpsAccT = 0; static int s_fpsAccN = 0;
+
+static const int FRAME_RING = 1024, WORST_FRAMES = 8;
+static struct FrameSample { uint64_t index; float ms, gpuMs; } s_frames[FRAME_RING];
+static uint64_t s_frameIndex;
+static int s_frameHead, s_frameCount;
+static FramePercentiles s_pacing;
+static uint64_t s_pacingQpc;
+static bool s_pacingDirty;
+static FrameRecord s_worst[WORST_FRAMES];
+static int s_worstCount, s_hitches;
+static float s_hitchThreshold;
+static FILE* s_hitchFile;
 
 static uint64_t Qpc() { LARGE_INTEGER t; QueryPerformanceCounter(&t); return (uint64_t)t.QuadPart; }
 
@@ -136,6 +150,96 @@ static void SortChildren(int parent) {
     s_nodes[parent].firstChild = sorted;
 }
 
+uint64_t FrameIndex() { return s_frameIndex; }
+int GetWorstFrames(const FrameRecord** out) { *out = s_worst; return s_worstCount; }
+void ResetWorstFrames() { s_worstCount = s_hitches = 0; }
+int HitchCount() { return s_hitches; }
+void SetHitchThreshold(float ms) { s_hitchThreshold = ms; }
+float GetHitchThreshold() { return s_hitchThreshold; }
+void SetHitchLog(const char* path) {
+    if (s_hitchFile) fclose(s_hitchFile);
+    s_hitchFile = path && *path ? fopen(path, "a") : nullptr;
+    static char buffer[4096]; // avoid a lazy stdio buffer allocation at the first hitch
+    if (s_hitchFile) setvbuf(s_hitchFile, buffer, _IOFBF, sizeof(buffer));
+}
+
+static void RefreshPacing(uint64_t now) {
+    if (!s_pacingDirty || (s_pacingQpc && now - s_pacingQpc < s_qpf * 0.25)) return;
+    const int n = s_frameCount;
+    static float sorted[FRAME_RING];
+    for (int i = 0; i < n; i++) sorted[i] = s_frames[i].ms;
+    std::sort(sorted, sorted + n);
+    // Nearest-rank percentiles; round the slowest 1% up to at least one frame.
+    auto rank = [&](int permille) { return sorted[(n * permille - 1) / 1000]; };
+    s_pacing.p50 = rank(500); s_pacing.p90 = rank(900);
+    s_pacing.p99 = rank(990); s_pacing.p999 = rank(999); s_pacing.maxMs = sorted[n - 1];
+    const int tail = (n + 99) / 100;
+    double total = 0;
+    for (int i = n - tail; i < n; i++) total += sorted[i];
+    s_pacing.low1Fps = total > 0 ? (float)(1000.0 * tail / total) : 0;
+    float limit = std::max(2 * s_pacing.p50, s_pacing.p50 + 1);
+    s_pacing.stutters = (int)((sorted + n) - std::upper_bound(sorted, sorted + n, limit));
+    s_pacing.frames = n;
+    s_pacingQpc = now;
+    s_pacingDirty = false;
+}
+FramePercentiles GetFramePercentiles() {
+    if (s_pacingDirty) RefreshPacing(Qpc());
+    return s_pacing;
+}
+
+static void CaptureScopes(FrameRecord& record, int i) {
+    const Node& n = s_nodes[i];
+    if (!n.dCalls) return; // this path exists in the tree, but not in this frame
+    record.scopes[record.scopeCount++] = { n.name, n.depth, n.dSelf, n.dTotal };
+    for (int c = n.firstChild; c != -1 && record.scopeCount < kMaxFrameScopes; c = s_nodes[c].nextSibling)
+        CaptureScopes(record, c);
+}
+
+static void RecordFrame(float ms, float timeSec, uint64_t now) {
+    const bool warmedUp = s_frameCount >= 60;
+    s_frames[s_frameHead] = { s_frameIndex, ms, -1 };
+    s_frameHead = (s_frameHead + 1) % FRAME_RING;
+    if (s_frameCount < FRAME_RING) s_frameCount++;
+    s_pacingDirty = true;
+    if (s_frameIndex >= 60 && (s_worstCount < WORST_FRAMES || ms > s_worst[s_worstCount - 1].frameMs)) {
+        if (s_worstCount < WORST_FRAMES) s_worstCount++;
+        int pos = s_worstCount - 1;
+        while (pos > 0 && ms > s_worst[pos - 1].frameMs) {
+            s_worst[pos] = s_worst[pos - 1];
+            pos--;
+        }
+        FrameRecord& r = s_worst[pos];
+        r.frameIndex = s_frameIndex; r.timeSec = timeSec; r.frameMs = ms; r.gpuMs = -1;
+        r.scopeCount = 0;
+        CaptureScopes(r, 0);
+    }
+
+    if (s_hitchThreshold > 0) {
+        if (ms <= s_hitchThreshold) return;
+    } else {
+        if (!warmedUp) return;
+        if (ms <= 4) return; // even a zero median cannot flag a shorter frame
+        RefreshPacing(now);
+        if (ms <= std::max(2 * s_pacing.p50, s_pacing.p50 + 4)) return;
+    }
+    s_hitches++;
+    if (!s_hitchFile) return;
+    RefreshPacing(now);
+    const Node* top[3] = {};
+    for (int i = 0; i < s_nodeCount; i++) {
+        const Node* n = &s_nodes[i];
+        if (!n->dCalls || n->dSelf <= 0) continue;
+        for (int j = 0; j < 3 && n; j++)
+            if (!top[j] || top[j]->dSelf < n->dSelf) std::swap(top[j], n);
+    }
+    fprintf(s_hitchFile, "hitch frame %llu t=%.3fs %.2f ms (p50 %.2f)", s_frameIndex, timeSec, ms, s_pacing.p50);
+    for (int i = 0; i < 3 && top[i]; i++)
+        fprintf(s_hitchFile, "%s%s %.2f", i ? ", " : " | ", top[i]->name, top[i]->dSelf);
+    fputc('\n', s_hitchFile);
+    fflush(s_hitchFile);
+}
+
 static void CsvTick(float frameMs);
 
 void FrameMark() {
@@ -148,17 +252,17 @@ void FrameMark() {
     s_lastFrameQpc = qpc; s_lastFrameTsc = tsc;
 
     double totalS = (qpc - s_qpc0) / s_qpf;
-    if (totalS > 0.01) s_ticksPerMs = (double)(tsc - s_tsc0) / (totalS * 1000.0);
-    if (s_ticksPerMs <= 0) { for (int i = 0; i < s_nodeCount; i++) { s_nodes[i].accTicks = 0; s_nodes[i].accCalls = 0; } return; }
+    if (totalS > 0) s_ticksPerMs = (double)(tsc - s_tsc0) / (totalS * 1000.0);
 
     // root = whole frame
     s_nodes[0].accTicks = frameTicks;
     s_nodes[0].accCalls = 1;
 
     if (!s_paused) {
+        const double msPerTick = s_ticksPerMs > 0 ? 1.0 / s_ticksPerMs : 0;
         for (int i = 0; i < s_nodeCount; i++) {
             Node& n = s_nodes[i];
-            n.dTotal = (float)(n.accTicks / s_ticksPerMs);
+            n.dTotal = (float)(n.accTicks * msPerTick);
             n.dCalls = n.accCalls;
             n.wSum += n.dTotal;
             if (n.dTotal < n.wMin) n.wMin = n.dTotal;
@@ -181,6 +285,7 @@ void FrameMark() {
         s_hist[s_histHead] = (float)frameMs;
         s_histHead = (s_histHead + 1) % HISTORY;
         if (s_histN < HISTORY) s_histN++;
+        RecordFrame((float)frameMs, (float)totalS, qpc);
     }
     for (int i = 0; i < s_nodeCount; i++) { s_nodes[i].accTicks = 0; s_nodes[i].accCalls = 0; }
 
@@ -191,6 +296,7 @@ void FrameMark() {
         s_fpsAccT = 0; s_fpsAccN = 0;
     }
     CsvTick((float)frameMs);
+    s_frameIndex++;
 }
 
 void SetStatWindow(int frames) {
@@ -239,6 +345,8 @@ static uint64_t  s_lastSampleQpc = 0;
 // drift ring: one sample per SampleProcess tick (~2 Hz), ~2 min of history
 static struct { float t, ram, vram; } s_drift[256];
 static int s_driftN = 0, s_driftHead = 0;
+static MemDrift s_memDrift = {}; // render-thread cache, refreshed only on publication
+static MemDrift CalculateMemDrift();
 static ULONGLONG s_lastKU = 0;
 static uint64_t  s_lastPageFaults = 0;
 static volatile LONG s_sampleState = 0;  // 0 idle, 1 sampling, 2 ready
@@ -272,6 +380,21 @@ static int            s_gpuProcCount = 0;
 static GpuSystemStats s_sampleGpuSys;
 static GpuProcess     s_sampleGpuProcs[MAX_GPU_TOP];
 static int            s_sampleGpuProcCount = 0;
+static std::atomic<bool> s_sampleGpu{true};
+static void ClearProcessGpu(ProcStats& ps) {
+    ps.gpuValid = false;
+    ps.gpu3D = ps.gpuCopy = ps.gpuCompute = ps.gpuVideo = ps.gpuOther = 0;
+}
+bool GetGpuSampling() { return s_sampleGpu.load(std::memory_order_relaxed); }
+void SetGpuSampling(bool enabled) {
+    if (GetGpuSampling() == enabled) return; // host submits its desired mode every frame
+    s_sampleGpu.store(enabled, std::memory_order_relaxed);
+    if (!enabled) {
+        ClearProcessGpu(s_ps);
+        s_gpuSys = {};
+        s_gpuProcCount = 0;
+    }
+}
 
 const GpuSystemStats& GetGpuSystemStats() { return s_gpuSys; }
 int GetGpuProcesses(const GpuProcess** out) { *out = s_gpuProcs; return s_gpuProcCount; }
@@ -317,7 +440,7 @@ static void ClassifyEngine(const wchar_t* nm, double v,
     }
 }
 
-static void FillProcessNames(GpuProcess* procs, int n) {
+static void FillProcessMetadata(GpuProcess* procs, int n, ProcStats& ps) {
     for (int i = 0; i < n; i++) {
         if (!procs[i].name[0])
             snprintf(procs[i].name, sizeof(procs[i].name), "pid_%u", procs[i].pid);
@@ -325,7 +448,9 @@ static void FillProcessNames(GpuProcess* procs, int n) {
     HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
     if (snap == INVALID_HANDLE_VALUE) return;
     PROCESSENTRY32W pe; pe.dwSize = sizeof(pe);
+    const DWORD selfPid = GetCurrentProcessId();
     if (Process32FirstW(snap, &pe)) do {
+        if (pe.th32ProcessID == selfPid) ps.threads = pe.cntThreads;
         for (int i = 0; i < n; i++) {
             if (procs[i].pid != pe.th32ProcessID) continue;
             WideCharToMultiByte(CP_UTF8, 0, pe.szExeFile, -1,
@@ -521,7 +646,6 @@ static void PdhSample(ProcStats& ps) {
         for (int i = 0; i < pidN; i++)
             if (byPid[i].pid == selfPid) { slot->dedicatedMB = byPid[i].dedicatedMB; break; }
     }
-    FillProcessNames(s_sampleGpuProcs, topN);
     s_sampleGpuProcCount = topN;
 
     int active = 0;
@@ -575,17 +699,14 @@ static void CALLBACK SampleProcessWorker(PTP_CALLBACK_INSTANCE, void*) {
     if (GetProcessHandleCount(GetCurrentProcess(), &hc))
         ps.handles = hc;
 
-    uint32_t threads = 0;
-    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
-    if (snap != INVALID_HANDLE_VALUE) {
-        THREADENTRY32 te; te.dwSize = sizeof(te);
-        DWORD pid = GetCurrentProcessId();
-        if (Thread32First(snap, &te)) do { if (te.th32OwnerProcessID == pid) threads++; } while (Thread32Next(snap, &te));
-        CloseHandle(snap);
-        ps.threads = threads;
+    if (GetGpuSampling()) {
+        PdhSample(ps);
+        FillProcessMetadata(s_sampleGpuProcs, s_sampleGpuProcCount, ps);
+    } else {
+        ClearProcessGpu(ps);
+        s_sampleGpuSys = {};
+        s_sampleGpuProcCount = 0;
     }
-
-    PdhSample(ps);
     s_sampleResult = ps;
     s_sampleResultQpc = now;
     InterlockedExchange(&s_sampleState, 2);
@@ -606,12 +727,19 @@ void SampleProcess() {
         s_gpuSys = s_sampleGpuSys;
         s_gpuProcCount = s_sampleGpuProcCount;
         memcpy(s_gpuProcs, s_sampleGpuProcs, sizeof(s_gpuProcs[0]) * s_gpuProcCount);
+        // The user may have disabled PDH while this sample was in flight.
+        if (!GetGpuSampling()) {
+            ClearProcessGpu(s_ps);
+            s_gpuProcCount = 0;
+            s_gpuSys = {};
+        }
         InterlockedExchange(&s_sampleState, 0);
 
         float tSec = (float)((s_sampleResultQpc - s_qpc0) / s_qpf);
         s_drift[s_driftHead] = { tSec, (float)s_ps.privMB, (float)s_ps.vramMB };
         s_driftHead = (s_driftHead + 1) % 256;
         if (s_driftN < 256) s_driftN++;
+        s_memDrift = CalculateMemDrift();
     }
 
     uint64_t now = Qpc();
@@ -625,7 +753,7 @@ void SampleProcess() {
     }
 }
 
-MemDrift GetMemDrift() {
+static MemDrift CalculateMemDrift() {
     MemDrift d = {};
     if (s_driftN < 8) return d;                       // need ~4s of samples
     int n = s_driftN;
@@ -662,27 +790,58 @@ MemDrift GetMemDrift() {
     d.valid = d.spanSec >= 60.0f;
     return d;
 }
+MemDrift GetMemDrift() { return s_memDrift; }
 const ProcStats& GetProcStats() { return s_ps; }
 
 // ========================================================= backend-pushed
 static GpuZone s_gpuZones[64]; static int s_gpuZoneCount = 0;
-static struct { const char* name; double sum; float mn, mx; float dAvg, dMin, dMax; } s_zoneAgg[64];
+static struct {
+    const char* name;
+    double sum; float mn, mx, dAvg, dMin, dMax;
+    double pxSum, prSum, dPxAvg, dPrAvg;   // window means survive the same roll as the ms stats
+} s_zoneAgg[64];
 static int s_zoneAggCount = 0, s_zoneAggN = 0;
+static uint64_t s_displayPixels = 0;   // width*height of the UI target
+static const char* const kUiPassZone = "UI pass";
+
+void     SetDisplayPixels(uint64_t pixels) { s_displayPixels = pixels; }
+uint64_t GetDisplayPixels() { return s_displayPixels; }
+
+static const GpuZone* FindZone(const char* name) {
+    for (int i = 0; i < s_gpuZoneCount; i++)
+        if (!strcmp(s_gpuZones[i].name, name)) return &s_gpuZones[i];
+    return nullptr;
+}
 static char    s_adapter[128] = "unknown adapter";
 static float   s_gpuBusyMs = 0;
 static float   s_gpuBusyEma = 0;   // for load-regime change detection
 
 void SetGpuZones(const GpuZone* z, int n) {
-    if (s_paused) return;
-    if (n > 64) n = 64;
+    SetGpuZonesForFrame(UINT64_MAX, z, n);
+}
+void SetGpuZonesForFrame(uint64_t frameIndex, const GpuZone* z, int n) {
+    if (s_paused && frameIndex == UINT64_MAX) return;
     if (n < 0 || !z) n = 0;              // zones switched off: clear, don't go stale
-    if (n) memcpy(s_gpuZones, z, n * sizeof(GpuZone));
-    s_gpuZoneCount = n;
 
     // Root-level zones only (depth 0): nested ranges are already inside "UI pass".
     float busy = 0;
     for (int i = 0; i < n; i++)
         if (z[i].depth == 0) busy += z[i].ms;
+    if (frameIndex != UINT64_MAX) {
+        // Normally only a few frames late. Gaps across pauses mean the serial
+        // alone cannot be used as a ring slot.
+        for (int j = 1; j <= s_frameCount; j++) {
+            FrameSample& f = s_frames[(s_frameHead - j + FRAME_RING) % FRAME_RING];
+            if (f.index == frameIndex) f.gpuMs = busy;
+            if (f.index <= frameIndex) break;
+        }
+        for (int j = 0; j < s_worstCount; j++)
+            if (s_worst[j].frameIndex == frameIndex) { s_worst[j].gpuMs = busy; break; }
+    }
+    if (s_paused) return;
+    if (n > 64) n = 64;
+    if (n) memcpy(s_gpuZones, z, n * sizeof(GpuZone));
+    s_gpuZoneCount = n;
     s_gpuBusyMs = busy;
 
     // Stress slider / scene changes leave stale avg/min/max for hundreds of frames.
@@ -707,17 +866,26 @@ void SetGpuZones(const GpuZone* z, int n) {
             s_zoneAgg[k].name = z[i].name;
             s_zoneAgg[k].sum = 0; s_zoneAgg[k].mn = 1e30f; s_zoneAgg[k].mx = 0;
             s_zoneAgg[k].dAvg = s_zoneAgg[k].dMin = s_zoneAgg[k].dMax = 0;
+            s_zoneAgg[k].pxSum = s_zoneAgg[k].prSum = 0;
+            s_zoneAgg[k].dPxAvg = s_zoneAgg[k].dPrAvg = 0;
         }
         s_zoneAgg[k].sum += z[i].ms;
         if (z[i].ms < s_zoneAgg[k].mn) s_zoneAgg[k].mn = z[i].ms;
         if (z[i].ms > s_zoneAgg[k].mx) s_zoneAgg[k].mx = z[i].ms;
+        // Unmeasured frames pull the shaded mean toward 0 only if the backend
+        // never measures; a zone with pixels stays comparable across frames.
+        s_zoneAgg[k].pxSum += (double)z[i].pixels;
+        s_zoneAgg[k].prSum += (double)z[i].prims;
     }
     if (++s_zoneAggN >= s_statWindow) {
         for (int j = 0; j < s_zoneAggCount; j++) {
             s_zoneAgg[j].dAvg = (float)(s_zoneAgg[j].sum / s_zoneAggN);
             s_zoneAgg[j].dMin = s_zoneAgg[j].mn;
             s_zoneAgg[j].dMax = s_zoneAgg[j].mx;
+            s_zoneAgg[j].dPxAvg = s_zoneAgg[j].pxSum / s_zoneAggN;
+            s_zoneAgg[j].dPrAvg = s_zoneAgg[j].prSum / s_zoneAggN;
             s_zoneAgg[j].sum = 0; s_zoneAgg[j].mn = 1e30f; s_zoneAgg[j].mx = 0;
+            s_zoneAgg[j].pxSum = s_zoneAgg[j].prSum = 0;
         }
         s_zoneAggN = 0;
     }
@@ -728,8 +896,12 @@ bool GetGpuZoneWindow(const char* name, ZoneStats* out) {
             if (s_zoneAgg[j].dAvg <= 0 && s_zoneAggN > 0) {   // window not rolled yet: running mean
                 out->avgMs = (float)(s_zoneAgg[j].sum / s_zoneAggN);
                 out->minMs = s_zoneAgg[j].mn; out->maxMs = s_zoneAgg[j].mx;
+                out->avgPixels = s_zoneAgg[j].pxSum / s_zoneAggN;
+                out->avgPrims = s_zoneAgg[j].prSum / s_zoneAggN;
             } else {
                 out->avgMs = s_zoneAgg[j].dAvg; out->minMs = s_zoneAgg[j].dMin; out->maxMs = s_zoneAgg[j].dMax;
+                out->avgPixels = s_zoneAgg[j].dPxAvg;
+                out->avgPrims = s_zoneAgg[j].dPrAvg;
             }
             return true;
         }
@@ -786,6 +958,7 @@ static int DumpNode(char* buf, int cap, int at, int idx, float frameMs) {
 }
 
 int Dump(char* buf, int cap, const char* extraInfo) {
+    InitOnce(); // an empty, not-yet-recorded tree still has a valid root
     SYSTEMTIME st; GetLocalTime(&st);
     const ProcStats& p = s_ps;
     float frameMs = s_nodes[0].dTotal;
@@ -794,8 +967,10 @@ int Dump(char* buf, int cap, const char* extraInfo) {
     at = Put(buf, cap, at, "%04d-%02d-%02d %02d:%02d:%02d | %s\n", st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond, s_adapter);
     if (extraInfo && *extraInfo) at = Put(buf, cap, at, "%s\n", extraInfo);
     at = Put(buf, cap, at, "\n-- PROCESS ------------------------------------------------\n");
-    at = Put(buf, cap, at, "CPU  : %5.1f%% of machine | %6.1f%% of one core | %d cores | %u threads | %u handles\n",
-             p.cpuTotalPct, p.cpuCorePct, p.cores, p.threads, p.handles);
+    char threads[16] = "?";   // only the process snapshot (GPU sampling) counts threads
+    if (p.threads) snprintf(threads, sizeof(threads), "%u", p.threads);
+    at = Put(buf, cap, at, "CPU  : %5.1f%% of machine | %6.1f%% of one core | %d cores | %s threads | %u handles\n",
+             p.cpuTotalPct, p.cpuCorePct, p.cores, threads, p.handles);
     at = Put(buf, cap, at, "RAM  : working set %.1f MB (peak %.1f) | private %.1f MB | %.0f page faults/s\n",
              p.wsMB, p.wsPeakMB, p.privMB, p.pageFaultsPerSec);
     at = Put(buf, cap, at, "GPU  : busy %.3f ms = %.1f%% of frame  (GPU timestamps; trust this)\n",
@@ -840,18 +1015,53 @@ int Dump(char* buf, int cap, const char* extraInfo) {
     at = Put(buf, cap, at, "\n-- FRAME --------------------------------------------------\n");
     at = Put(buf, cap, at, "%.0f fps | %.3f ms avg | min %.3f | max %.3f (last %d frames)%s\n",
              s_fps, s_avgMs, FrameMinMs(), FrameMaxMs(), s_histN, s_paused ? "  [PAUSED]" : "");
+    const FramePercentiles pacing = GetFramePercentiles();
+    at = Put(buf, cap, at, "\n-- FRAME PACING (last %d frames) ---------------------------\n", pacing.frames);
+    at = Put(buf, cap, at, "p50 %.3f | p90 %.3f | p99 %.3f | p99.9 %.3f | max %.3f ms | 1%% low %.1f fps\n",
+             pacing.p50, pacing.p90, pacing.p99, pacing.p999, pacing.maxMs, pacing.low1Fps);
+    at = Put(buf, cap, at, "stutters %d | hitches %d since reset | threshold %.3f ms%s\n",
+             pacing.stutters, s_hitches, s_hitchThreshold > 0 ? s_hitchThreshold : std::max(2 * pacing.p50, pacing.p50 + 4),
+             s_hitchThreshold > 0 ? "" : " (auto after 60 frames)");
+    at = Put(buf, cap, at, "\n-- SLOWEST FRAMES -----------------------------------------\n");
+    if (!s_worstCount) at = Put(buf, cap, at, "(none)\n");
+    for (int i = 0; i < s_worstCount; i++) {
+        const FrameRecord& r = s_worst[i];
+        at = Put(buf, cap, at, "frame %llu t=%.3fs %.3f ms | GPU ", r.frameIndex, r.timeSec, r.frameMs);
+        if (r.gpuMs >= 0) at = Put(buf, cap, at, "%.3f ms\n", r.gpuMs);
+        else at = Put(buf, cap, at, "?\n");
+        for (int j = 0; j < r.scopeCount; j++) {
+            const FrameScope& s = r.scopes[j];
+            if (s.totalMs >= 0.005f)
+                at = Put(buf, cap, at, "  %*s%s  self %.3f / total %.3f ms\n", s.depth * 2, "", s.name, s.selfMs, s.totalMs);
+        }
+    }
     at = Put(buf, cap, at, "\n-- CPU TREE (ms, avg/min/max over last %d frames) ---------\n", s_statWindow);
     at = Put(buf, cap, at, "%-34s %8s %8s %8s %8s %8s %6s %6s\n", "scope", "self", "total", "avg", "min", "max", "calls", "%frame");
     at = DumpNode(buf, cap, at, 0, frameMs);
     at = Put(buf, cap, at, "\n-- GPU ZONES (ms, frames-in-flight latent) -----------------\n");
+    bool anyPixels = false;
+    for (int i = 0; i < s_gpuZoneCount; i++) if (s_gpuZones[i].pixels) anyPixels = true;
     for (int i = 0; i < s_gpuZoneCount; i++) {
+        const GpuZone& z = s_gpuZones[i];
         ZoneStats zs = {};
-        GetGpuZoneWindow(s_gpuZones[i].name, &zs);
-        at = Put(buf, cap, at, "%*s%-*s %8.3f | avg %7.3f  min %7.3f  max %7.3f\n",
-                 s_gpuZones[i].depth * 2, "", 34 - s_gpuZones[i].depth * 2,
-                 s_gpuZones[i].name, s_gpuZones[i].ms, zs.avgMs, zs.minMs, zs.maxMs);
+        GetGpuZoneWindow(z.name, &zs);
+        // Extra columns trail the historical text so old parsers still match.
+        at = Put(buf, cap, at, "%*s%-*s %8.3f | avg %7.3f  min %7.3f  max %7.3f",
+                 z.depth * 2, "", 34 - z.depth * 2,
+                 z.name, z.ms, zs.avgMs, zs.minMs, zs.maxMs);
+        if (anyPixels)
+            at = Put(buf, cap, at, " | %6u prims  %9.3f Mpx  %7.2f px/prim",
+                     z.prims, z.pixels / 1e6, z.prims ? (double)z.pixels / (double)z.prims : 0.0);
+        at = Put(buf, cap, at, "\n");
     }
     if (!s_gpuZoneCount) at = Put(buf, cap, at, "(none)\n");
+    if (anyPixels) {
+        const GpuZone* ui = FindZone(kUiPassZone);
+        const uint64_t dp = GetDisplayPixels();
+        if (ui && dp)
+            at = Put(buf, cap, at, "shaded %.3f Mpx = %.2fx screen (%.3f Mpx) | %u prims\n",
+                     ui->pixels / 1e6, (double)ui->pixels / (double)dp, dp / 1e6, ui->prims);
+    }
     at = Put(buf, cap, at, "\n-- TRACKED MEMORY -----------------------------------------\n");
     for (int i = 0; i < s_memCount; i++)
         at = Put(buf, cap, at, "%-34s %10.2f MB\n", s_mem[i].name, s_mem[i].bytes / (1024.0 * 1024.0));
@@ -900,8 +1110,18 @@ static FILE* s_csvFile = nullptr;
 static double s_csvAcc = 0;
 static char  s_csvPath[260] = "prim32_profile.csv";
 
+static void OpenCsv() {
+    s_csvFile = fopen(s_csvPath, "a");
+    if (!s_csvFile) { s_csv = false; return; }
+    static char buffer[4096];
+    setvbuf(s_csvFile, buffer, _IOFBF, sizeof(buffer));
+    fseek(s_csvFile, 0, SEEK_END);
+    if (ftell(s_csvFile) == 0)
+        fprintf(s_csvFile, "time,fps,frame_ms,cpu_core_pct,ws_mb,private_mb,gpu3d_pct,gpu_copy_pct,vram_mb,threads,gpu_ui_ms,sys_gpu_all_pct,sys_gpu_3d_pct,top_gpu_proc,top_gpu_pct,p99_ms,low1_fps,ui_mpx\n");
+}
 void SetCsvLog(bool e) {
     s_csv = e;
+    if (e && !s_csvFile) OpenCsv();
     if (!e && s_csvFile) { fclose(s_csvFile); s_csvFile = nullptr; }
 }
 bool GetCsvLog() { return s_csv; }
@@ -909,6 +1129,7 @@ void SetCsvPath(const char* path) {
     if (!path || !*path) return;
     if (s_csvFile) { fclose(s_csvFile); s_csvFile = nullptr; }   // reopen at the new path
     snprintf(s_csvPath, sizeof(s_csvPath), "%s", path);
+    if (s_csv) OpenCsv();
 }
 
 static void CsvTick(float frameMs) {
@@ -916,21 +1137,17 @@ static void CsvTick(float frameMs) {
     s_csvAcc += frameMs / 1000.0;
     if (s_csvAcc < 1.0) return;
     s_csvAcc = 0;
-    if (!s_csvFile) {
-        s_csvFile = fopen(s_csvPath, "a");
-        if (!s_csvFile) { s_csv = false; return; }
-        fseek(s_csvFile, 0, SEEK_END);
-        if (ftell(s_csvFile) == 0)
-            fprintf(s_csvFile, "time,fps,frame_ms,cpu_core_pct,ws_mb,private_mb,gpu3d_pct,gpu_copy_pct,vram_mb,threads,gpu_ui_ms,sys_gpu_all_pct,sys_gpu_3d_pct,top_gpu_proc,top_gpu_pct\n");
-    }
     SYSTEMTIME st; GetLocalTime(&st);
     float gpuUi = s_gpuZoneCount ? s_gpuZones[0].ms : 0;
     const char* topName = s_gpuProcCount ? s_gpuProcs[0].name : "";
     float topPct = s_gpuProcCount ? s_gpuProcs[0].utilTotal : 0;
-    fprintf(s_csvFile, "%02d:%02d:%02d,%.0f,%.3f,%.1f,%.1f,%.1f,%.1f,%.1f,%.1f,%u,%.3f,%.1f,%.1f,\"%s\",%.1f\n",
+    const FramePercentiles pacing = GetFramePercentiles();
+    const GpuZone* ui = FindZone(kUiPassZone);
+    const double uiMpx = ui ? ui->pixels / 1e6 : 0.0;
+    fprintf(s_csvFile, "%02d:%02d:%02d,%.0f,%.3f,%.1f,%.1f,%.1f,%.1f,%.1f,%.1f,%u,%.3f,%.1f,%.1f,\"%s\",%.1f,%.3f,%.1f,%.3f\n",
             st.wHour, st.wMinute, st.wSecond, s_fps, s_avgMs, s_ps.cpuCorePct,
             s_ps.wsMB, s_ps.privMB, s_ps.gpu3D, s_ps.gpuCopy, s_ps.vramMB, s_ps.threads, gpuUi,
-            s_gpuSys.totalAll, s_gpuSys.total3D, topName, topPct);
+            s_gpuSys.totalAll, s_gpuSys.total3D, topName, topPct, pacing.p99, pacing.low1Fps, uiMpx);
     fflush(s_csvFile);
 }
 

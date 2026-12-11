@@ -126,6 +126,10 @@ The vertex shader clamps the generated quad against the corresponding clip recta
 
 This avoids changing the hardware scissor rectangle for every clipped region.
 
+Text emission skips glyph quads wholly outside the horizontal clip. Partially
+visible glyphs still go through vertex-shader clipping; kerning, wrapping, and
+measured text extents include the entire string.
+
 ### One pipeline
 
 The standard backend uses:
@@ -260,7 +264,6 @@ The current Windows implementation uses:
 
 - D3D12
 - DXGI
-- D3DCompiler
 - GDI fallback rasterizer and optional FreeType rasterizer
 - WIC for image decoding
 - PDH for per-process GPU utilization
@@ -289,6 +292,16 @@ cmake --build build --config Release
 
 The demo is built by default only when Prim32 is the top-level CMake project.
 
+### Shaders
+
+`src/backends/prim32_shaders.hlsl` is compiled at build time into the checked-in
+`src/backends/prim32_shaders_gen.h`; nothing is compiled when the application
+starts. Both build paths run `scripts/build_shaders.ps1`, which recompiles with
+`fxc` (Windows SDK) only when the HLSL changed, and fails the build if it changed
+and `fxc` cannot be found. A toolchain without `fxc` builds from the checked-in
+header. CMake writes its generated copy in the build directory; cleaning a
+CMake build does not remove the distributed header.
+
 ### Add to an existing CMake project
 
 Copy the Prim32 repository into your project, then link its namespaced target:
@@ -313,7 +326,6 @@ No source paths or Windows libraries need to be repeated in the parent project.
 ```text
 d3d12.lib
 dxgi.lib
-d3dcompiler.lib
 gdi32.lib
 user32.lib
 ole32.lib
@@ -360,6 +372,10 @@ if (!prim32_dx12::Init(context, backendDesc))
 
 ```cpp
 prim32::FrameMem frameMem = prim32_dx12::NewFrame();
+if (!frameMem.prims || !frameMem.clips || !frameMem.primCap || !frameMem.clipCap)
+{
+    return false; // Do not build, render, or notify execution for this frame.
+}
 
 prim32::IO io = prim32::PollWin32Input(
     hwnd,
@@ -388,7 +404,9 @@ if (prim32::Begin("Control Panel"))
 prim32::End();
 
 prim32::DrawData* drawData = prim32::EndFrame();
-prim32_dx12::Render(drawData, commandList);
+// Pass the RTV you bound for the UI: rasterized cached layers (below) need it
+// on the frame they re-bake. nullptr is fine when you use none.
+prim32_dx12::Render(drawData, commandList, &uiRtv);
 ```
 
 ## Input and keybinds
@@ -461,6 +479,22 @@ Use `GetScrollX`, `GetScrollY`, `SetScrollX`, and `SetScrollY` while a child
 is active; call the setters before emitting that child’s content. Zero width or height makes that axis fill the remaining parent
 content area. `CF_AlwaysVerticalScrollbar` shows a scrollbar even
 when all content fits; `CF_NoBackground` and `CF_Border` control decoration.
+
+Rows scrolled out of a region cost almost nothing: text and widgets that cannot
+touch the clip rectangle keep their layout and emit no primitives. For a long
+list of equal-height rows, a list clipper also skips building the hidden rows:
+
+```cpp
+int first, last;
+if (prim32::BeginListClip(rowCount, 0.0f, &first, &last))   // 0 = one text line per row
+{
+    for (int i = first; i < last; ++i)
+    {
+        prim32::TextF("row %d", i);
+    }
+}
+prim32::EndListClip();
+```
 
 After submitting the command list:
 
@@ -614,6 +648,12 @@ prim32::DestroyImage(logo);
 
 Image handles are generational. A stale handle will not resolve to a newly allocated image that happens to reuse the same registry slot.
 
+Identical images share one texture. Loading the same file again, or pixels that
+decode to the same content, returns a new handle to the texture that already
+exists; it is released when its last handle is destroyed.
+`LoadImageFromRgba` reads the caller's pixels during the call without making an
+intermediate CPU copy. The caller can reuse or free the buffer after it returns.
+
 ## Fonts
 
 Fonts can be loaded from disk or memory.
@@ -732,7 +772,7 @@ The current widget set includes:
 
 - Windows
 - Text
-- Formatted text
+- Formatted text (`TextF`; `prim32::Format` writes formatted text to a caller-owned buffer and returns the length actually written)
 - Colored text
 - Buttons
 - Invisible buttons
@@ -903,14 +943,40 @@ Cached layers reduce:
 - Upload bandwidth
 - Per-frame mapped-memory writes
 
-Cached layers do not reduce:
+CPU staging is reserved for the layer's lifetime, committed by `BeginCache`,
+trimmed to the recorded size by `EndCache`, and decommitted entirely once the
+backend has copied that version to the GPU. A retained layer costs no CPU RAM
+between re-records, so `layer->prims` is only valid while recording.
 
-- Pixel shading
-- Overdraw
-- Rasterization cost
-- Blend cost
+### Rasterized cached layers
 
-Caching helps most when the application is CPU emit-bound or upload-bandwidth-bound.
+Primitive caches still rasterize, shade and blend every primitive every frame.
+`CACHE_RASTERIZE` flattens the layer into a texture once per version and then
+draws **one** textured quad per frame:
+
+```cpp
+prim32::CachedLayer* minimapLayer =
+    prim32::CreateCachedLayer(100000, "minimap", prim32::CACHE_RASTERIZE);
+// or: layer->flags = prim32::CACHE_RASTERIZE; then re-record
+```
+
+- `EndCache` computes a conservative layer bound (line caps and shadow falloff
+  included, clipped). The texture is that size, in the render-target format.
+- The bake happens inside `Render` on the frame after a re-record and needs the
+  `rtv` argument (the backend switches to the layer texture and re-binds yours).
+  Without it, that version draws as primitives until a frame provides one.
+- After a successful bake the primitive VRAM block is released: the texture
+  replaces it. The composite is premultiplied, so blending matches the
+  primitive path (measured max difference: 2/255 per channel at whole-pixel offsets).
+- `DrawCached` offsets are snapped to whole pixels for rasterized layers.
+
+Measured (RTX 3060, 1680x945, ~1M-prim stress cache): GPU UI pass
+0.453 ms -> 0.039 ms, 1983 -> 5206 fps, VRAM 166 -> 53 MB.
+Use it for content that changes rarely; every re-record re-bakes.
+
+Primitive caches help most when the application is CPU emit-bound or
+upload-bandwidth-bound; rasterized caches also remove the raster, shading and
+blend cost of unchanged content.
 
 ## Texture table
 
@@ -930,7 +996,7 @@ uint32_t textureSlot =
 
 The returned slot can be used with the lower-level image primitive API.
 
-The default shader table currently supports 64 texture slots.
+The default shader table supports 256 texture slots (`InitDesc::maxTextures`).
 
 ## Frame memory
 
@@ -945,20 +1011,41 @@ The backend waits only when it is about to reuse a frame slot that the GPU has n
 ```cpp
 prim32::FrameMem frameMem =
     prim32_dx12::NewFrame();
+if (!frameMem.prims || !frameMem.clips || !frameMem.primCap || !frameMem.clipCap)
+{
+    return false; // Leave this frame unsubmitted.
+}
 ```
 
-The default primitive capacity is one million primitives per frame.
+The primitive region follows demand. A slot starts at 4,096 primitives, is
+sized from what the previous frame needed (rounded up to a power of two), and
+grows in the middle of a frame when the frame needs more. A stable demand of at
+most half a slot's capacity shrinks it after two seconds. Nothing has to be
+declared in advance.
 
-At 32 bytes per primitive, one million primitives require approximately 32 MB per frame slot.
-
-Increase `maxPrims` when needed:
+`maxPrims` is the hard ceiling (default 1,048,576: 32 MB per slot when fully
+used). Raise it when needed:
 
 ```cpp
 backendDesc.maxPrims =
     2u * 1024u * 1024u;
 ```
 
-Check for overflow:
+Window and widget layout request headroom; text reserves room for its own glyphs.
+The inline draw functions do not grow the buffer. Before a batch of raw draws,
+reserve the number of primitives the batch will emit:
+
+```cpp
+if (prim32::ReservePrims(context, segmentCount))
+{
+    for (uint32_t i = 0; i < segmentCount; ++i)
+        prim32::DrawLine(context, points[i].x, points[i].y,
+                         points[i + 1].x, points[i + 1].y, color, 1.0f);
+}
+```
+
+Without the reservation, primitives beyond the free room are dropped for that
+frame and `Stats::overflow` is set; the same happens at `maxPrims`:
 
 ```cpp
 prim32::Stats stats =
@@ -966,9 +1053,54 @@ prim32::Stats stats =
 
 if (stats.overflow)
 {
-    // Raise maxPrims.
+    // Reserve before the bulk draw, or raise maxPrims.
 }
 ```
+
+`InitDesc::initialPrims` and `NewFrame(requiredPrims)` reserve room up front. They
+are only worth using for a known large burst, which then never grows mid-frame.
+A reservation above `maxPrims`, or a failed allocation, returns empty `FrameMem`.
+
+The profiler's mapped upload-ring row sums actual resource allocation sizes,
+including each slot's 64 KiB clip region; it is not physical residency or
+process-private commit.
+
+## Backend options
+
+```cpp
+backendDesc.disableGpuUploadHeap = false;   // default: try CPU-visible VRAM for the ring
+backendDesc.imageMips = false;              // default: one level per image
+prim32_dx12::SetGpuZoneDetail(false);      // only the whole "UI pass" timestamp pair
+prim32_dx12::SetDebugMarkers(-1);          // -1 auto (PIX/RenderDoc loaded), 0 off, 1 on
+prim32_dx12::BackendInfo info = prim32_dx12::GetBackendInfo();
+```
+
+- **GPU upload heap.** When `D3D12_OPTIONS16.GPUUploadHeapSupported` reports
+  support (Resizable BAR, a recent driver, and an OS whose D3D12 runtime has the
+  feature), the per-frame primitive ring is allocated in `D3D12_HEAP_TYPE_GPU_UPLOAD`.
+  The CPU writes straight into VRAM and the vertex shader reads local memory
+  instead of fetching over PCIe. The backend falls back to the system-RAM upload
+  heap per allocation when the feature, the allocation, or VRAM budget headroom
+  (2x the request) is missing. `info.gpuUploadHeap` and the profiler's memory rows
+  show which heap is active. The ring stays write-only from the CPU.
+- **Staging arena.** Glyph-atlas updates and cached-layer uploads share one
+  persistently mapped staging buffer per frame slot. It grows by powers of two
+  and is released after two idle seconds, so no frame calls `CreateCommittedResource`
+  for an upload.
+- **Per-range GPU zones** put a timestamp pair around every draw range. Use
+  `--coarse-gpu-zones` in the demo, or `SetGpuZoneDetail(false)`, to keep just
+  pass timing. Without per-range queries or debug markers, the backend can draw
+  adjacent dynamic ranges together if their primitive indices are contiguous
+  and their offsets and clip base match. It never reorders ranges or merges
+  across cached layers. The demo's `draws` count is the number of actual GPU
+  draws, not the number of ranges built by the UI.
+- **Debug markers** wrap the UI pass, each range, raster bakes and uploads in
+  `BeginEvent`/`EndEvent` for PIX, Nsight and RenderDoc. Every backend resource is
+  named with `SetName`.
+- **Image mips.** `imageMips = true` gives every RGBA image a full mip chain and
+  samples it trilinearly. Worth it when images are drawn well below their native
+  size (1024x1024 sprites drawn at 48 px: UI pass 0.055 -> 0.013 ms) at the cost
+  of a third more image memory, so it is opt-in.
 
 ## Profiling
 
@@ -1017,6 +1149,18 @@ prim32_dx12::GpuZoneEnd(commandList);
 
 GPU timing results are delayed by the number of frames in flight.
 
+Pixel statistics add how much each range shaded:
+
+```cpp
+prim32_dx12::SetGpuPixelStats(true);
+```
+
+Each zone then reports pixel-shader invocations and submitted primitives, and
+the dump shows the pass total as megapixels and as a multiple of the screen
+(overdraw). The counting queries slow the pass they measure about threefold, so
+only one frame every 100 ms carries them; that frame reports the previous
+frame's timings, and the frames between report its counts.
+
 ### Process metrics
 
 Call:
@@ -1045,6 +1189,11 @@ Tracked data includes:
 - Shared GPU memory usage
 - Shared GPU memory budget
 
+Process sampling remains asynchronous at roughly 2 Hz. One process snapshot
+refreshes executable names and the current process's thread count, including
+when PDH GPU counters are unavailable. Memory-drift statistics update when a
+new sample is published, not on every UI frame.
+
 ### Memory inventory
 
 Register known allocations:
@@ -1057,6 +1206,9 @@ p32prof::TrackMem(
 ```
 
 The profiler displays tracked totals and the difference between tracked memory and process private memory.
+The inventory mixes CPU and GPU allocation estimates, so `private - tracked`
+is not a valid estimate of unaccounted process memory. Compare process private
+bytes, working set, and individual resource allocations separately.
 
 ### Profiler UI
 
@@ -1069,6 +1221,11 @@ p32prof::ShowProfiler(
     "optional build or scene information"
 );
 ```
+
+Numeric rows and their bars are omitted only when conservatively outside the
+profiler window. Names, controls, tree traversal, scrolling, and layout still
+run every frame. Bounds use the active font's cached printable ASCII metrics;
+an incomplete cache or nonfinite bounds disables this culling for that frame.
 
 ### Clipboard dump
 
@@ -1089,6 +1246,41 @@ The profiler writes one row per second to:
 ```text
 prim32_profile.csv
 ```
+
+Columns include `p99_ms` and `low1_fps`.
+
+### Frame pacing and slow frames
+
+Averages hide hitches. The profiler keeps the last 1024 frame times and every
+frame's GPU time (attached when its timestamps resolve, matched by frame serial):
+
+```cpp
+p32prof::FramePercentiles fp = p32prof::GetFramePercentiles();
+// fp.p50 / p90 / p99 / p999 / maxMs, fp.low1Fps ("1% low"), fp.stutters
+
+const p32prof::FrameRecord* worst = nullptr;
+int n = p32prof::GetWorstFrames(&worst);   // 8 slowest since reset, slowest first
+// worst[i].frameMs, worst[i].gpuMs, worst[i].scopes[]: the full CPU tree of THAT frame
+p32prof::ResetWorstFrames();
+
+p32prof::SetHitchThreshold(0.0f);          // 0 = auto: > max(2*p50, p50 + 4 ms)
+p32prof::SetHitchLog("hitches.log");       // one line per hitch with its top 3 scopes
+```
+
+A hitch-log line looks like:
+
+```text
+hitch frame 0 t=0.078s 78.24 ms (p50 78.24) | DrawList demo 75.78, Backend Render 1.35, Present 0.35
+```
+
+The profiler window shows the percentile line, highlights over-limit bars in the
+frame graph, and lists the slowest frames. Click one to expand its scope
+breakdown. Dumps include `FRAME PACING` and `SLOWEST FRAMES` sections.
+
+`p32prof::SetGpuSampling(false)` skips the expensive PDH GPU-engine enumeration
+and the process snapshot. CPU, RAM, handles and page faults are still sampled.
+The demo enables it only while the profiler or the budget governor is visible.
+With it off, the idle run's page faults dropped from about 2,800/s to 2/s.
 
 ## Performance notes
 
@@ -1123,6 +1315,46 @@ These numbers are benchmark-specific and depend on:
 - Overdraw
 
 Use the built-in profiler to identify the active bottleneck.
+
+### Benchmark script
+
+```bat
+scripts\run_benchmarks.bat before
+rem ... change code, rebuild ...
+scripts\run_benchmarks.bat after
+```
+
+Each label runs sixteen fixed scenarios (UI, overdraw, shadows, 1M-prim cache
+with and without rasterization, text, static, idle on-demand, and eight real-UI
+scenes) and writes one diffable dump to `build\bench_<label>.txt`. An optional
+second argument selects the executable and a third runs only the scenarios
+whose name contains it.
+
+Demo switches for efficiency testing: `--on-demand` (render only on
+input/animation, `--idle-hz N` refresh), `--cache-raster`, `--latency N`
+(frame-latency waitable swapchain, default 2), `--coarse-gpu-zones`,
+`--no-gpu-upload-heap`, `--markers -1|0|1`, `--hitch-log path`, `--hitch-ms X`,
+`--pixel-stats`, `--image-mips`.
+
+The demo uses three swapchain buffers and three backend frame slots by default.
+Pass `--double-buffer` to use two of each. This reduces swapchain and upload-ring
+memory, but can increase waits on a busy GPU. `--latency N` controls the present
+queue separately and is capped at the selected slot count.
+
+Use `--target-fps 60` for a 16.67 ms frame budget without enabling VSync.
+The limiter waits only for the unused budget. If a frame misses its deadline,
+it skips the wait and starts a fresh schedule. This caps the app's frame rate;
+it cannot guarantee display timing. The CPU/GPU budget governor takes precedence
+over a fixed cap and waits only for the unused part of its adaptive period,
+without a busy-wait tail. In a hitch dump, compare `WaitSwapchain` and `Present`
+with the GPU timestamps before attributing a stall to rendering.
+
+`--mode 9` to `--mode 14` are the real-UI scenes: 24 overlapping panels, charts,
+panels stacked under one large window, static panels, minified images and long
+scrolling lists. `--bare` hides the demo's own windows and parks the cursor so a
+scene renders the same every run, `--opaque-windows` makes window backgrounds
+opaque (which lets hidden windows and shadow interiors be skipped), and
+`--list-clipper` builds the long lists through `BeginListClip`.
 
 ### Common bottlenecks
 
@@ -1176,7 +1408,8 @@ Possible fixes:
 - Lower render resolution
 - Avoid drawing hidden content
 
-Caching cannot remove rasterization or blend cost.
+Primitive caching cannot remove rasterization or blend cost; a `CACHE_RASTERIZE`
+layer can, for content that does not change every frame.
 
 #### Presentation bound
 
@@ -1252,9 +1485,7 @@ Known limitations include:
 - No built-in color picker
 - No arbitrary triangle primitive
 - Fixed texture-table size
-- Fixed primitive capacity per frame
 - Single-context resource registry assumptions
-- Runtime shader compilation through FXC
 - Windows GDI font baking
 - Windows WIC image decoding
 

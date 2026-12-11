@@ -35,25 +35,33 @@ using namespace prim32;
 template <class T> static void SafeRelease(T*& p) { if (p) { p->Release(); p = nullptr; } }
 
 // ------------------------------------------------------------------ D3D state
-static const UINT kFrames = 3;
+static const UINT kMaxFrames = 3;
+static UINT                       g_frameCount = kMaxFrames;
 static HWND                       g_hwnd;
 static ID3D12Device*              g_device;
 static ID3D12CommandQueue*        g_queue;
 static IDXGISwapChain3*           g_swap;
 static ID3D12DescriptorHeap*      g_rtvHeap;
-static ID3D12Resource*            g_back[kFrames];
-static D3D12_CPU_DESCRIPTOR_HANDLE g_rtv[kFrames];
-static ID3D12CommandAllocator*    g_alloc[kFrames];
+static ID3D12Resource*            g_back[kMaxFrames];
+static D3D12_CPU_DESCRIPTOR_HANDLE g_rtv[kMaxFrames];
+static ID3D12CommandAllocator*    g_alloc[kMaxFrames];
 static ID3D12GraphicsCommandList* g_cl;
 static ID3D12Fence*               g_fence;
 static HANDLE                     g_fenceEvent;
+static HANDLE                     g_frameLatencyWaitable;
 static UINT64                     g_fenceCounter;
-static UINT64                     g_slotFence[kFrames];
+static UINT64                     g_slotFence[kMaxFrames];
 static UINT                       g_frame;
 static bool                       g_tearing;
 static int                        g_width = 1680, g_height = 945;
 static bool                       g_occluded;
 static float                      g_mouseWheel;
+static int                        s_latency = 2;
+
+static UINT SwapChainFlags() {
+    return DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT |
+           (g_tearing ? DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING : 0);
+}
 
 static void WaitIdle() {
     g_queue->Signal(g_fence, ++g_fenceCounter);
@@ -66,20 +74,19 @@ static void WaitIdle() {
 static void CreateRTVs() {
     UINT stride = g_device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
     D3D12_CPU_DESCRIPTOR_HANDLE h = g_rtvHeap->GetCPUDescriptorHandleForHeapStart();
-    for (UINT i = 0; i < kFrames; i++) {
+    for (UINT i = 0; i < g_frameCount; i++) {
         g_swap->GetBuffer(i, IID_PPV_ARGS(&g_back[i]));
         g_rtv[i] = { h.ptr + (size_t)i * stride };
         g_device->CreateRenderTargetView(g_back[i], nullptr, g_rtv[i]);
     }
-    p32prof::TrackMem("gpu: swapchain buffers", (uint64_t)g_width * g_height * 4 * kFrames);
+    p32prof::TrackMem("gpu: swapchain buffers", (uint64_t)g_width * g_height * 4 * g_frameCount);
 }
 
 static void Resize(int w, int h) {
     if (!g_swap || w <= 0 || h <= 0) return;
     WaitIdle();
-    for (UINT i = 0; i < kFrames; i++) SafeRelease(g_back[i]);
-    g_swap->ResizeBuffers(kFrames, w, h, DXGI_FORMAT_UNKNOWN,
-                          g_tearing ? DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING : 0);
+    for (UINT i = 0; i < g_frameCount; i++) SafeRelease(g_back[i]);
+    g_swap->ResizeBuffers(g_frameCount, w, h, DXGI_FORMAT_UNKNOWN, SwapChainFlags());
     g_width = w; g_height = h;   // BEFORE CreateRTVs so TrackMem sees the new size
     CreateRTVs();
 }
@@ -110,22 +117,25 @@ static bool InitD3D() {
     sd.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
     sd.SampleDesc.Count = 1;
     sd.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
-    sd.BufferCount = kFrames;
+    sd.BufferCount = g_frameCount;
     sd.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
-    sd.Flags = g_tearing ? DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING : 0;
+    sd.Flags = SwapChainFlags();
     IDXGISwapChain1* sc1 = nullptr;
     if (FAILED(factory->CreateSwapChainForHwnd(g_queue, g_hwnd, &sd, nullptr, nullptr, &sc1))) { factory->Release(); return false; }
     sc1->QueryInterface(IID_PPV_ARGS(&g_swap));
     sc1->Release();
     factory->MakeWindowAssociation(g_hwnd, DXGI_MWA_NO_ALT_ENTER);
     factory->Release();
+    if (!g_swap || FAILED(g_swap->SetMaximumFrameLatency(s_latency))) return false;
+    g_frameLatencyWaitable = g_swap->GetFrameLatencyWaitableObject();
+    if (!g_frameLatencyWaitable) return false;
 
     D3D12_DESCRIPTOR_HEAP_DESC hd = {};
-    hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV; hd.NumDescriptors = kFrames;
+    hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV; hd.NumDescriptors = g_frameCount;
     g_device->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&g_rtvHeap));
     CreateRTVs();
 
-    for (UINT i = 0; i < kFrames; i++)
+    for (UINT i = 0; i < g_frameCount; i++)
         g_device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&g_alloc[i]));
     g_device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, g_alloc[0], nullptr, IID_PPV_ARGS(&g_cl));
     g_cl->Close();
@@ -216,16 +226,27 @@ static bool WriteShotBmp(const char* path) {
 }
 
 // ------------------------------------------------------------------ stress UI
-static int   s_mode = 1;            // 0 rects 1 rounded 2 circles 3 glyphs 4 clusters 5 overdraw 6 shadows 7 images 8 text
+// 0 rects 1 rounded 2 circles 3 glyphs 4 clusters 5 overdraw 6 shadows 7 images 8 text
+// 9 panels 10 charts 11 stacked 12 static-panels 13 min-images 14 long-lists (real-UI scenes)
+static int   s_mode = 1;
 static int   s_countExp = 60;       // slider 0..100 -> 1k..2M log scale
 static bool  s_animate = true;
+static bool  s_onDemand = false, s_idleRecently = false;
+static int   s_idleHz = 4;
+static bool  s_cacheStress = false, s_cacheRaster = false;
+static bool  s_disableGpuUploadHeap = false;
+static int   s_markers = -1;
 static bool  s_bigQuads = false;
 static bool  s_vsync = false;
 static bool  s_extraWindows = false;
 static bool  s_profiler = true;
+static bool  s_bare = false;           // scene only: none of the demo's own windows
+static bool  s_opaqueWindows = false;  // theme default is a 96%-opaque window background
+static bool  s_pixelStats = false;     // pixels shaded per window (pipeline-statistics queries)
 static bool  s_childDemo = false;
 // Per-frame timestamp queries + resolve. Only useful while the profiler is up.
 static bool  s_gpuZones = true;
+static bool  s_perWindowGpuZones = true;
 
 // ---- full-resolution image stress -----------------------------------------
 static const int kImageStressCount = 50;
@@ -289,12 +310,13 @@ static float s_dumpAfter = 0.0f;    // 0 = never (F10 only)
 static float s_exitAfter = 0.0f;    // 0 = run until closed
 static bool  s_dumped = false;
 // Latest "res ... | prims ..." banner, shared by the profiler window and dumps.
-static char  s_extraInfo[320] = "";
+static char  s_extraInfo[512] = "";
 
 static void WriteDump() {
-    char info[460];
-    if (s_runLabel[0]) snprintf(info, sizeof(info), "run: %s\n%s", s_runLabel, s_extraInfo);
-    else               snprintf(info, sizeof(info), "%s", s_extraInfo);
+    char info[sizeof(s_extraInfo) + sizeof(s_runLabel) + 64];
+    snprintf(info, sizeof(info), "%s%s%s%s\nframe slots %u | latency %d",
+             s_runLabel[0] ? "run: " : "", s_runLabel, s_runLabel[0] ? "\n" : "",
+             s_extraInfo, g_frameCount, s_latency);
     p32prof::DumpToFile(s_dumpPath, info, s_dumpAppend);
 }
 
@@ -322,6 +344,7 @@ static float CpuScopeAvg(const char* name) {
 // Which wall are we on? Computed from measured splits so the answer is
 // always in front of you instead of needing dump forensics.
 static const char* BottleneckVerdict() {
+    if (s_onDemand && s_idleRecently) return "on-demand (idle by design)";
     float frame = p32prof::FrameAvgMs();
     if (frame < 0.01f) return "warming up";
     p32prof::ZoneStats zs;
@@ -329,7 +352,7 @@ static const char* BottleneckVerdict() {
     if (p32prof::GetGpuZoneWindow("UI pass", &zs)) gpu += zs.avgMs;
     if (p32prof::GetGpuZoneWindow("Clear+Barrier", &zs)) gpu += zs.avgMs;
     float build = CpuScopeAvg("BuildUI");
-    float wait  = CpuScopeAvg("WaitFrameFence");
+    float wait  = CpuScopeAvg("WaitFrameFence") + CpuScopeAvg("WaitSwapchain");
     float pres  = CpuScopeAvg("Present");
     if (s_budget)               return "budget governor (sleeping by design)";
     if (s_targetFps > 0.0f && s_lastSleepMs > 0.01f)
@@ -343,25 +366,13 @@ static const char* BottleneckVerdict() {
 }
 
 // Feed-forward from measured per-frame cost + slow feedback against the
-// process-wide measured usage (GetProcessTimes / PDH GPU engines), then
-// sleep the remainder of the period on a high-resolution waitable timer.
-static void GovernorSleep() {
-    static HANDLE timer = nullptr; static bool tried = false;
-    static LARGE_INTEGER qpf = {}; static uint64_t nextDue = 0;
-    if (!qpf.QuadPart) QueryPerformanceFrequency(&qpf);
-    if (!tried) {
-        tried = true;
-#ifndef CREATE_WAITABLE_TIMER_HIGH_RESOLUTION
-#define CREATE_WAITABLE_TIMER_HIGH_RESOLUTION 0x00000002
-#endif
-        timer = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
-        if (!timer) timer = CreateWaitableTimerExW(nullptr, nullptr, 0, TIMER_ALL_ACCESS);
-    }
+// process-wide measured usage (GetProcessTimes / PDH GPU engines).
+static void UpdateBudgetPeriod() {
     // reset the controller whenever the budgets change (no stale state)
     static float pbc = -1, pbg = -1;
     if (pbc != s_budgetCpu || pbg != s_budgetGpu) {
         pbc = s_budgetCpu; pbg = s_budgetGpu;
-        s_trimCpu = 1.0f; s_trimGpu = 1.0f; nextDue = 0;
+        s_trimCpu = 1.0f; s_trimGpu = 1.0f;
     }
     const p32prof::ProcStats& ps = p32prof::GetProcStats();
     float gpuMs = p32prof::GetGpuBusyMs();
@@ -392,80 +403,79 @@ static void GovernorSleep() {
     }
     float pCpu = s_activeMs / (s_budgetCpu * 0.01f * cores) * s_trimCpu;
     s_periodMs = ClampF(pGpu > pCpu ? pGpu : pCpu, 0.0f, 500.0f);
-
-    LARGE_INTEGER now; QueryPerformanceCounter(&now);
-    uint64_t periodTicks = (uint64_t)(s_periodMs * (double)qpf.QuadPart / 1000.0);
-    if (!nextDue || nextDue + periodTicks < (uint64_t)now.QuadPart) nextDue = (uint64_t)now.QuadPart;
-    nextDue += periodTicks;
-    if ((uint64_t)now.QuadPart < nextDue) {
-        double remainMs = (double)(nextDue - (uint64_t)now.QuadPart) * 1000.0 / (double)qpf.QuadPart;
-        s_lastSleepMs = (float)remainMs;
-        if (timer) {
-            LARGE_INTEGER due; due.QuadPart = -(LONGLONG)(remainMs * 10000.0);
-            SetWaitableTimer(timer, &due, 0, nullptr, nullptr, FALSE);
-            WaitForSingleObject(timer, (DWORD)(remainMs + 32.0));
-        } else {
-            Sleep((DWORD)remainMs);
-        }
-    } else {
-        s_lastSleepMs = 0;
-    }
 }
 
-// Deadline-based cap for reproducible frame-rate tests. The high-resolution
-// waitable timer avoids the coarse 15.6 ms behavior of plain Sleep on Windows.
-// This is a ceiling, not a claim: if rendering takes longer than the requested
-// period, the live FPS counter reports the lower rate and no sleep is added.
-static void TargetFpsSleep() {
-    static HANDLE timer = nullptr;
-    static LARGE_INTEGER qpf = {};
-    static uint64_t nextDue = 0;
-    static float previousTarget = -1.0f;
-    if (s_targetFps <= 0.0f) { nextDue = 0; s_lastSleepMs = 0.0f; return; }
-    if (!qpf.QuadPart) QueryPerformanceFrequency(&qpf);
-    if (!timer) {
-        timer = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
-                                       TIMER_ALL_ACCESS);
-        if (!timer) timer = CreateWaitableTimerExW(nullptr, nullptr, 0, TIMER_ALL_ACCESS);
-    }
+#ifndef CREATE_WAITABLE_TIMER_HIGH_RESOLUTION
+#define CREATE_WAITABLE_TIMER_HIGH_RESOLUTION 0x00000002
+#endif
 
+struct FrameCap {
+    HANDLE timer = nullptr;
+    LONGLONG lastDeadline = 0, lastPeriod = 0;
+    ~FrameCap() { if (timer) CloseHandle(timer); }
+};
+
+// Pace to the schedule, not to "one period from the end of rendering".
+// A late frame has already spent its budget waiting or working. Return now
+// and start a fresh schedule; don't add another period or burst to catch up.
+static void PaceFrame(FrameCap& cap, LONGLONG frameStart, LONGLONG frequency, bool fixedRate) {
+    const LONGLONG period = (LONGLONG)(frequency * ((double)s_periodMs / 1000.0) + 0.5);
+    // Budget periods adapt every frame; only a continuous fixed cap has a phase to keep.
+    const LONGLONG due = (fixedRate && cap.lastDeadline && period == cap.lastPeriod
+                           ? cap.lastDeadline : frameStart) + period;
+    cap.lastPeriod = fixedRate ? period : 0;
     LARGE_INTEGER now;
     QueryPerformanceCounter(&now);
-    const uint64_t period = (uint64_t)((double)qpf.QuadPart / s_targetFps);
-    if (previousTarget != s_targetFps || !nextDue ||
-        (uint64_t)now.QuadPart > nextDue + period * 2) {
-        previousTarget = s_targetFps;
-        nextDue = (uint64_t)now.QuadPart + period;
-    } else {
-        nextDue += period;
+    if (now.QuadPart >= due) {
+        cap.lastDeadline = now.QuadPart;
+        s_lastSleepMs = 0;
+        return;
+    }
+    const LONGLONG start = now.QuadPart;
+    if (!cap.timer) {
+        cap.timer = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                                           TIMER_MODIFY_STATE | SYNCHRONIZE);
+        if (!cap.timer) cap.timer = CreateWaitableTimerW(nullptr, FALSE, nullptr);
     }
 
-    if ((uint64_t)now.QuadPart >= nextDue) { s_lastSleepMs = 0.0f; return; }
-    const double remainMs = (double)(nextDue - (uint64_t)now.QuadPart) *
-                            1000.0 / (double)qpf.QuadPart;
-    s_lastSleepMs = (float)remainMs;
-    if (timer) {
-        LARGE_INTEGER due;
-        due.QuadPart = -(LONGLONG)(remainMs * 10000.0);
-        SetWaitableTimer(timer, &due, 0, nullptr, nullptr, FALSE);
-        WaitForSingleObject(timer, (DWORD)(remainMs + 32.0));
-    } else {
-        Sleep((DWORD)remainMs);
-    }
+    // Block for the bulk of the interval. The final precision wait is bounded
+    // by 0.4 ms and by 1/64 of a period, including at high target rates.
+    const LONGLONG tail = fixedRate ? ((period / 64 < frequency / 2500) ? period / 64 : frequency / 2500) : 0;
+    do {
+        const LONGLONG left = due - now.QuadPart;
+        if (left > tail) {
+            LARGE_INTEGER relative;
+            relative.QuadPart = -(LONGLONG)((double)(left - tail) * 1e7 / frequency + 1);
+            if (!cap.timer || !SetWaitableTimer(cap.timer, &relative, 0, nullptr, nullptr, FALSE) ||
+                WaitForSingleObject(cap.timer, INFINITE) != WAIT_OBJECT_0)
+                Sleep((DWORD)ceil((double)left * 1000.0 / frequency));
+        } else {
+            YieldProcessor();
+        }
+        QueryPerformanceCounter(&now);
+    } while (now.QuadPart < due);
+    // Ordinary wake jitter must not accumulate, but a full lost period cannot
+    // be recovered without producing a short catch-up frame.
+    cap.lastDeadline = now.QuadPart - due >= period ? now.QuadPart : due;
+    s_lastSleepMs = (float)((now.QuadPart - start) * 1000.0 / frequency);
 }
 
 static uint32_t StressCount() {
-    // log scale: 1'000 .. 2'000'000
-    float t = s_countExp / 100.0f;
-    return (uint32_t)(1000.0 * pow(2000.0, (double)t));
+    static int previousExp = -1;
+    static uint32_t count = 0;
+    if (previousExp != s_countExp) {
+        // Preserve the original float division and double pow on a cache miss.
+        float t = s_countExp / 100.0f;
+        count = (uint32_t)(1000.0 * pow(2000.0, (double)t));
+        previousExp = s_countExp;
+    }
+    return count;
 }
 
 static inline uint32_t Hash32(uint32_t x) {
     x ^= x >> 16; x *= 0x7feb352du; x ^= x >> 15; x *= 0x846ca68bu; x ^= x >> 16;
     return x;
 }
-
-static bool s_cacheStress = false;
 
 static void LoadImageStress() {
     if (s_imageLoadAttempted) return;
@@ -582,33 +592,48 @@ static void BuildTextStress(Context* c, float time) {
 static void EmitGrid(Context* c, uint32_t n, float W, float H,
                      const float* wobX, const float* wobY) {
     // rects / rounded / circles — SIMD emit path.
-    // Everything invariant is hoisted into per-column tables once per frame;
+    // Geometry and metadata survive identical inputs; animated rects do not.
     // the inner loop is one SSE2 add + xor and two non-temporal 16-byte
     // streams per primitive, written straight into mapped GPU memory.
     P32PROF_SCOPE("emit grid");
-    int cols = (int)ceilf(sqrtf((float)n * (W / H)));
-    if (cols < 1) cols = 1;
-    if (cols > 4096) cols = 4096;
-    int rows = (int)((n + cols - 1) / cols);
-    float cellW = W / cols, cellH = H / (rows > 0 ? rows : 1);
-    float sz = s_bigQuads ? 150.0f : (cellW < cellH ? cellW : cellH) * 0.9f;
-    if (!s_bigQuads && sz > 22) sz = 22;
-    if (sz < 0.75f) sz = 0.75f;
-
-    const uint32_t type = s_mode == 0 ? PRIM_RECT : s_mode == 1 ? PRIM_RECT_ROUNDED : PRIM_CIRCLE;
-    const uint32_t meta = PackMeta(type, c->curClip, 0);
-    const uint32_t uv0  = s_mode == 1 ? PackF16x2(sz * 0.3f, 0.0f) : 0;
-    const uint32_t alpha = (s_bigQuads ? 0x5Au : 0xFFu) << 24;
+    ReservePrims(c, n);   // bulk AddPrims below: nothing in between makes room
+    static bool valid = false, previousBig;
+    static uint32_t previousN, previousClip;
+    static float previousW, previousH;
+    static int previousMode;
+    static int cols, rows;
+    static float cellW, cellH, sz;
+    static uint32_t alpha;
 
     static __m128  colRect[4096];   // {x0, 0, x1, 0}
     static __m128i colTail[4096];   // {uv0, uv1, colHash(no alpha), meta}
+    if (!valid || previousN != n || previousW != W || previousH != H ||
+        previousMode != s_mode || previousBig != s_bigQuads || previousClip != c->curClip) {
+        cols = (int)ceilf(sqrtf((float)n * (W / H)));
+        if (cols < 1) cols = 1;
+        if (cols > 4096) cols = 4096;
+        rows = (int)((n + cols - 1) / cols);
+        cellW = W / cols; cellH = H / (rows > 0 ? rows : 1);
+        sz = s_bigQuads ? 150.0f : (cellW < cellH ? cellW : cellH) * 0.9f;
+        if (!s_bigQuads && sz > 22) sz = 22;
+        if (sz < 0.75f) sz = 0.75f;
+        const uint32_t type = s_mode == 0 ? PRIM_RECT : s_mode == 1 ? PRIM_RECT_ROUNDED : PRIM_CIRCLE;
+        const uint32_t meta = PackMeta(type, c->curClip, 0);
+        const uint32_t uv0 = s_mode == 1 ? PackF16x2(sz * 0.3f, 0.0f) : 0;
+        alpha = (s_bigQuads ? 0x5Au : 0xFFu) << 24;
+        for (int col = 0; col < cols; col++) {
+            uint32_t hc = Hash32((uint32_t)col * 2654435761u) & 0x00FFFFFFu;
+            colTail[col] = _mm_setr_epi32((int)uv0, 0, (int)hc, (int)meta);
+        }
+        previousN = n; previousW = W; previousH = H;
+        previousMode = s_mode; previousBig = s_bigQuads; previousClip = c->curClip;
+        valid = true;
+    }
     {
         P32PROF_SCOPE("column tables");
         for (int col = 0; col < cols; col++) {
             float x = col * cellW + wobX[col & 255];
             colRect[col] = _mm_setr_ps(x, 0.0f, x + sz, 0.0f);
-            uint32_t hc = Hash32((uint32_t)col * 2654435761u) & 0x00FFFFFFu;
-            colTail[col] = _mm_setr_epi32((int)uv0, 0, (int)hc, (int)meta);
         }
     }
 
@@ -627,10 +652,195 @@ static void EmitGrid(Context* c, uint32_t n, float W, float H,
         }
         i += want;
     }
-    _mm_sfence();   // make NT stores visible before command submission
+}
+
+// ---- real-UI scenes (modes 9-14) -------------------------------------------
+// The stress modes measure raw primitive throughput. These measure what an
+// application's UI costs instead: window chrome, borders, shadows, labels,
+// scroll regions, diagonal lines, stacked windows and minified images. Every
+// scene is a pure function of `time` (fully static with --no-animate), so two
+// builds can be compared from their dumps.
+static const char* const kSceneNames[] = { "panels", "charts", "stacked", "static-panels", "min-images", "long-lists" };
+static const char* SceneName() { return s_mode >= 9 && s_mode <= 14 ? kSceneNames[s_mode - 9] : "-"; }
+
+struct PanelState { bool checks[4]; float f[2]; int i; };
+static PanelState s_panelState[32];
+
+// One screenful of ordinary widgets. `t` only feeds the values shown.
+static void PanelContent(int idx, float t, int repeats) {
+    PanelState& ps = s_panelState[idx & 31];
+    PushID(idx);
+    for (int r = 0; r < repeats; r++) {
+        PushID(r);
+        Button("Apply"); SameLine(); Button("Revert"); SameLine(); Button("Export");
+        Button("Start"); SameLine(); Button("Stop");   SameLine(); Button("Reset view");
+        Checkbox("Enabled", &ps.checks[0]); SameLine(); Checkbox("Visible", &ps.checks[1]);
+        Checkbox("Locked", &ps.checks[2]);  SameLine(); Checkbox("Pinned", &ps.checks[3]);
+        SliderFloat("Strength", &ps.f[0], 0.0f, 1.0f);
+        SliderFloat("Radius", &ps.f[1], 0.0f, 64.0f, "%.1f px");
+        SliderInt("Samples", &ps.i, 0, 64);
+        ProgressBar(fmodf(0.37f + idx * 0.11f + t * 0.1f, 1.0f));
+        Text("Status:"); SameLine(); Text("ready"); SameLine(); Text("queue"); SameLine(); Text("idle");
+        TextF("frame %.3f ms", 4.0f + sinf(t * 1.3f + idx) * 2.0f);
+        SameLine(); TextF("load %d%%", (int)(50.0f + 40.0f * sinf(t + idx * 0.7f)));
+        TextF("items %d / %d", 128 + (int)(t * 10.0f) % 64, 4096);
+        SameLine(); TextF("mem %.1f MB", 96.0f + idx + cosf(t) * 3.0f);
+        PopID();
+    }
+    if (BeginChild("log", { 340, 70 }, CF_Border)) {
+        for (int k = 0; k < 6; k++) TextF("[%02d] event %d ok", k, idx * 10 + k);
+        EndChild();
+    }
+    PopID();
+}
+
+static bool s_imageMips = false;     // InitDesc::imageMips
+static bool s_listClipper = false;   // scene 14: skip hidden rows in the app (BeginListClip)
+
+static void BuildScene(Context* c, float time) {
+    const float t = s_animate ? time : 0.0f;
+    const float W = (float)g_width, H = (float)g_height;
+    const uint32_t fixed = WF_NoBringToFront | WF_NoMove;
+    char name[32];
+    switch (s_mode) {
+    case 9: {   // overlapping panels: chrome, borders, shadows, widget labels
+        P32PROF_SCOPE("scene panels");
+        const float ww = 380.0f, wh = 420.0f;       // < 180000 px^2: the soft shadow is drawn
+        for (int i = 0; i < 24; i++) {
+            snprintf(name, sizeof(name), "Panel %02d##sp%d", i, i);
+            SetNextWindowPos({ (i % 6) * (W - ww) / 5.0f, (i / 6) * (H - wh) / 3.0f }, true);
+            SetNextWindowSize({ ww, wh });
+            if (Begin(name, fixed)) PanelContent(i, t, 1);
+            End();
+        }
+    } break;
+    case 10: {  // plots: short chart segments plus long diagonal connectors
+        P32PROF_SCOPE("scene charts");
+        DrawList* draw = GetDrawList();
+        for (int i = 0; i < 6; i++) {
+            snprintf(name, sizeof(name), "Chart %d##sc%d", i, i);
+            SetNextWindowPos({ 20.0f + (i % 3) * 550.0f, 20.0f + (i / 3) * 460.0f }, true);
+            SetNextWindowSize({ 520.0f, 400.0f });
+            if (Begin(name, fixed | WF_NoShadow)) {
+                const Vec2 p = GetCursorScreenPos();
+                const float pw = 500.0f, ph = 350.0f;
+                Dummy({ pw, ph });
+                draw->Rect(prim32::Rect{ p.x, p.y, pw, ph }, c->style.colors[ZC_Border], 1.0f);
+                for (int gi = 1; gi < 11; gi++) {
+                    const float gy = p.y + ph * gi / 11.0f, gx = p.x + pw * gi / 11.0f;
+                    draw->Line({ p.x, gy }, { p.x + pw, gy }, COL32(60, 66, 80, 160), 1.0f);
+                    draw->Line({ gx, p.y }, { gx, p.y + ph }, COL32(60, 66, 80, 160), 1.0f);
+                }
+                // A typical series: many short segments, whose bounding boxes are already tight.
+                for (int s = 0; s < 4; s++) {
+                    const Col col = COL32(90 + s * 40, 200 - s * 30, 140 + s * 25, 255);
+                    Vec2 prev = { p.x, p.y + ph * 0.5f };
+                    for (int k = 1; k <= 128; k++) {
+                        const Vec2 cur = { p.x + pw * k / 128.0f,
+                            p.y + ph * (0.5f + 0.4f * sinf(k * 0.11f * (s + 1) + t * (0.7f + s * 0.2f) + i)) };
+                        draw->Line(prev, cur, col, 1.5f);
+                        prev = cur;
+                    }
+                }
+                // Node-graph style connectors: long diagonals, where a bounding-box quad is mostly empty.
+                for (int k = 0; k < 24; k++) {
+                    const uint32_t h = Hash32((uint32_t)(i * 97 + k) * 2654435761u);
+                    const Vec2 a = { p.x + (h & 255) / 255.0f * pw * 0.3f,
+                                     p.y + ((h >> 8) & 255) / 255.0f * ph + sinf(t + k) * 6.0f };
+                    const Vec2 b = { p.x + pw * (0.7f + ((h >> 16) & 255) / 255.0f * 0.3f),
+                                     p.y + (h >> 24) / 255.0f * ph };
+                    draw->Line(a, b, COL32(200, 170, 90, 200), 1.5f);
+                }
+            }
+            End();
+        }
+    } break;
+    case 11: {  // eleven panels completely covered by one large window
+        P32PROF_SCOPE("scene stacked");
+        for (int i = 0; i < 11; i++) {
+            snprintf(name, sizeof(name), "Under %02d##st%d", i, i);
+            SetNextWindowPos({ 40.0f + (i % 4) * 395.0f, 30.0f + (i / 4) * 230.0f }, true);
+            SetNextWindowSize({ 380.0f, 420.0f });
+            if (Begin(name, fixed)) PanelContent(i, t, 1);
+            End();
+        }
+        // Created last, so it is on top. Its opaque interior (the rect shrunk by
+        // the corner radius) contains every panel above including their shadows.
+        SetNextWindowPos({ 10.0f, 5.0f }, true);
+        SetNextWindowSize({ 1660.0f, 935.0f });
+        if (Begin("Cover##stc", fixed)) PanelContent(11, t, 2);
+        End();
+    } break;
+    case 12: {  // panels whose content never changes, next to one small window that does
+        P32PROF_SCOPE("scene static panels");
+        for (int i = 0; i < 8; i++) {
+            snprintf(name, sizeof(name), "Static %d##ss%d", i, i);
+            SetNextWindowPos({ 10.0f + (i % 4) * 418.0f, 10.0f + (i / 4) * 466.0f }, true);
+            SetNextWindowSize({ 400.0f, 440.0f });
+            if (Begin(name, fixed)) PanelContent(i, 0.0f, 1);
+            End();
+        }
+        SetNextWindowPos({ W - 200.0f, H - 70.0f }, true);
+        SetNextWindowSize({ 190.0f, 60.0f });
+        if (Begin("Clock##ssc", fixed | WF_NoShadow)) TextF("t = %.2f s", t);
+        End();
+    } break;
+    case 13: {  // large textures drawn small: every sprite samples a 1024x1024 image at 48 px
+        P32PROF_SCOPE("scene min images");
+        static ImageHandle tex[4];
+        static bool made = false;
+        if (!made) {
+            made = true;
+            if (uint32_t* px = (uint32_t*)malloc(1024u * 1024u * 4u)) {
+                for (uint32_t k = 0; k < 4; k++) {
+                    for (uint32_t y = 0; y < 1024; y++)
+                        for (uint32_t x = 0; x < 1024; x++) {
+                            const uint32_t h = Hash32((x * 73856093u) ^ (y * 19349663u) ^ (k * 83492791u));
+                            const bool checker = (((x >> 3) ^ (y >> 3)) & 1u) != 0;
+                            px[y * 1024 + x] = 0xFF000000u | (checker ? h : (h >> 2) & 0x3F3F3Fu);
+                        }
+                    tex[k] = LoadImageFromRgba(px, 1024, 1024);
+                }
+                free(px);
+            }
+        }
+        DrawList draw = { c };
+        const float s = 48.0f, drift = fmodf(t * 30.0f, s);
+        const int cols = (int)(W / s) + 2, rows = (int)(H / s) + 2;
+        for (int r = 0; r < rows; r++)
+            for (int col = 0; col < cols; col++)
+                draw.Image(tex[(r * cols + col) & 3], prim32::Rect{ col * s - drift, r * s - drift, s, s });
+    } break;
+    case 14: {  // scroll regions holding far more rows than fit
+        P32PROF_SCOPE("scene long lists");
+        static const char* const words[] = { "idle", "queued", "running", "blocked", "done", "failed", "retry", "paused" };
+        for (int i = 0; i < 6; i++) {
+            snprintf(name, sizeof(name), "List %d##sl%d", i, i);
+            SetNextWindowPos({ 20.0f + (i % 3) * 550.0f, 20.0f + (i / 3) * 460.0f }, true);
+            SetNextWindowSize({ 500.0f, 420.0f });
+            if (Begin(name, fixed)) {
+                if (BeginChild("rows", { 0, 0 }, CF_Border)) {
+                    int first = 0, last = 1500;
+                    // Without the clipper every row is still formatted and measured
+                    // (hidden rows are culled at emit); with it, only visible rows run.
+                    if (!s_listClipper || BeginListClip(1500, 0.0f, &first, &last))
+                        for (int r = first; r < last; r++)
+                            TextF("row %04d  value %.3f  %s", r, r * 0.137f + t, words[(r + i) & 7]);
+                    if (s_listClipper) EndListClip();
+                    EndChild();
+                }
+            }
+            End();
+        }
+    } break;
+    }
 }
 
 static void BuildStress(Context* c, float time) {
+    if (s_mode >= 9) {
+        BuildScene(c, time);
+        return;
+    }
     if (s_mode == 7) {
         BuildImageStress(c, time);
         return;
@@ -680,6 +890,7 @@ static void BuildStress(Context* c, float time) {
     if (s_mode == 4) {   // fake widget clusters: 8 prims each
         P32PROF_SCOPE("emit widget clusters");
         uint32_t clusters = n / 8;
+        ReservePrims(c, clusters * 11u);   // the stroke is four edge strips
         float cw = 150, ch = 64;
         int cols = (int)(W / cw); if (cols < 1) cols = 1;
         for (uint32_t i = 0; i < clusters; i++) {
@@ -701,6 +912,7 @@ static void BuildStress(Context* c, float time) {
 
     if (s_mode == 5) {   // overdraw: big blended gradient rects — pure fill/blend rate
         P32PROF_SCOPE("emit overdraw");
+        ReservePrims(c, n);
         for (uint32_t i = 0; i < n; i++) {
             uint32_t h = Hash32(i * 2654435761u);
             float sz = 220.0f + (float)(h & 255);
@@ -715,6 +927,7 @@ static void BuildStress(Context* c, float time) {
 
     if (s_mode == 6) {   // shadows: 3x-inflated quads + gaussian ALU per pixel
         P32PROF_SCOPE("emit shadows");
+        ReservePrims(c, n);
         for (uint32_t i = 0; i < n; i++) {
             uint32_t h = Hash32(i * 0x9E3779B9u);
             float x = (float)(h % (uint32_t)W) + wobX[i & 255];
@@ -733,18 +946,21 @@ static void BuildStress(Context* c, float time) {
         static uint64_t bakedKey = ~0ull;
         static const float zeroWob[256] = {};
         uint64_t key = ((uint64_t)s_mode << 52) ^ ((uint64_t)n << 12)
+                     ^ ((uint64_t)s_cacheRaster << 63)
                      ^ ((uint64_t)(s_bigQuads ? 1 : 0) << 8)
                      ^ ((uint64_t)g_width << 24) ^ (uint64_t)g_height;
         if (!cacheL) {
             cacheL = CreateCachedLayer(2u * 1024u * 1024u, "stress cache");
-            if (cacheL) p32prof::TrackMem("cpu: stress cache staging", (uint64_t)cacheL->primCap * sizeof(Prim));
         }
         if (cacheL && bakedKey != key) {
             P32PROF_SCOPE("bake (only on change)");
-            bakedKey = key;
+            cacheL->flags = s_cacheRaster ? CACHE_RASTERIZE : CACHE_NONE;
             BeginCache(cacheL);
-            EmitGrid(c, n, W, H, zeroWob, zeroWob);
-            EndCache();
+            if (cacheL->recording) {
+                EmitGrid(c, n, W, H, zeroWob, zeroWob);
+                EndCache();
+                bakedKey = key;
+            }
         }
         Vec2 off = s_animate ? Vec2{ wobX[0] * 2.5f, wobY[0] * 2.5f } : Vec2{ 0, 0 };
         DrawCached(cacheL, off);
@@ -870,20 +1086,57 @@ static void ShowChildDemo() {
 }
 
 // -------------------------------------------------------------------- main UI
+static void FinishBanner(const prim32_dx12::BackendInfo& backend) {
+    size_t used = strlen(s_extraInfo);
+    snprintf(s_extraInfo + used, sizeof(s_extraInfo) - used,
+             "\nring %s | raster %s | on-demand %s | scene %s | opaque %s | pixelstats %s\nbound by: %s",
+             backend.gpuUploadHeap ? "vram" : "sysmem", s_cacheRaster ? "on" : "off",
+             s_onDemand ? "on" : "off", SceneName(), s_opaqueWindows ? "on" : "off",
+             s_pixelStats ? "on" : "off", BottleneckVerdict());
+}
+
+// "res ... | prims ..." for the current mode; FinishBanner appends the rest.
+static void ComposeBanner() {
+    Stats stp = GetStats();
+    const auto gpu = prim32_dx12::GetGpuStats();
+    if (s_mode == 7) {
+        snprintf(s_extraInfo, sizeof(s_extraInfo),
+                 "res %dx%d | prims %u | draws %u | streamed %.1f MB/frame | image stress %d/%d @ %.0fx%.0f"
+                 " | target %.0f fps | vsync %s",
+                 g_width, g_height, stp.prims, gpu.drawCalls,
+                 gpu.bytesStreamed / 1048576.0,
+                 s_imageLoadedCount, kImageStressCount,
+                 s_imageNaturalSize.x, s_imageNaturalSize.y,
+                 s_targetFps, s_vsync ? "on" : "off");
+    } else if (s_mode == 8) {
+        snprintf(s_extraInfo, sizeof(s_extraInfo),
+                 "res %dx%d | prims %u | draws %u | streamed %.1f MB/frame | vsync %s | text stress x %u glyphs"
+                 " | %s | font %s",
+                 g_width, g_height, stp.prims, gpu.drawCalls,
+                 gpu.bytesStreamed / 1048576.0,
+                 s_vsync ? "on" : "off", StressCount(),
+                 s_textWrapped ? "wrap+measure (DrawTextOpt)" : "plain DrawText",
+                 s_textAltFont && IsValid(s_textFont) ? "loaded (own atlas page)" : "built-in (slot 0)");
+    } else {
+        snprintf(s_extraInfo, sizeof(s_extraInfo),
+                 "res %dx%d | prims %u | draws %u | streamed %.1f MB/frame | vsync %s | stress mode %d x %u"
+                 " | budget %s (cpu %.2f%%, gpu %.2f%%, period %.2f ms)",
+                 g_width, g_height, stp.prims, gpu.drawCalls,
+                 gpu.bytesStreamed / 1048576.0,
+                 s_vsync ? "on" : "off", s_mode, StressCount(),
+                 s_budget ? "ON" : "off", s_budgetCpu, s_budgetGpu, s_periodMs);
+    }
+}
+
 static void BuildUI(Context* c, float time, float fps, float frameMs) {
     {   P32PROF_SCOPE("Stress payload");
         BuildStress(c, time);
     }
-    if (s_imageTestOnly) {
-        Stats stp = GetStats();
-        snprintf(s_extraInfo, sizeof(s_extraInfo),
-                 "res %dx%d | prims %u | draws %u | image stress %d/%d @ %.0fx%.0f"
-                 " | target uncapped | vsync off\nbound by: %s",
-                 g_width, g_height, stp.prims, stp.ranges,
-                 s_imageLoadedCount, kImageStressCount,
-                 s_imageNaturalSize.x, s_imageNaturalSize.y,
-                 BottleneckVerdict());
-        return; // dedicated test: leave every sprite unobscured by benchmark UI
+    const auto backend = prim32_dx12::GetBackendInfo();
+    if (s_bare || s_imageTestOnly) {   // scene only: leave the benchmark UI out of the measurement
+        ComposeBanner();
+        FinishBanner(backend);
+        return;
     }
     P32PROF_SCOPE("Windows");
 
@@ -898,7 +1151,10 @@ static void BuildUI(Context* c, float time, float fps, float frameMs) {
         TextColored(COL32(140, 170, 220, 255), "CPU build");
         SameLine(); TextF("%.3f ms", st.buildMs);
         TextF("%u prims   %u draws   %.1f MB/frame",
-              st.prims, st.ranges, gst.bytesStreamed / (1024.0 * 1024.0));
+              st.prims, gst.drawCalls, gst.bytesStreamed / (1024.0 * 1024.0));
+        TextF("ring: %s | raster caches %u / %.1f MB | staging %.1f MB",
+              backend.gpuUploadHeap ? "VRAM (GPU upload heap)" : "system RAM (upload heap)",
+              backend.rasterCaches, backend.rasterCacheBytes / 1048576.0, backend.stagingBytes / 1048576.0);
         TextColored(COL32(255, 200, 120, 255), "bound by:");
         SameLine(); TextF("%s", BottleneckVerdict());
         if (st.overflow) TextColored(COL32(255, 90, 90, 255), "PRIM BUFFER FULL — raise maxPrims");
@@ -927,6 +1183,12 @@ static void BuildUI(Context* c, float time, float fps, float frameMs) {
         if (Button("Shadows##m6")) { s_mode = 6; }
         if (Button("Images x50##m7")) { s_mode = 7; } SameLine();
         if (Button("Text##m8")) { s_mode = 8; }
+        if (Button("Panels##m9"))  { s_mode = 9; }  SameLine();
+        if (Button("Charts##m10")) { s_mode = 10; } SameLine();
+        if (Button("Stacked##m11")){ s_mode = 11; } SameLine();
+        if (Button("Static##m12")) { s_mode = 12; }
+        if (Button("Min images##m13")) { s_mode = 13; } SameLine();
+        if (Button("Long lists##m14")) { s_mode = 14; }
         Checkbox("animate##an", &s_animate);
         if (s_mode == 8) {
             SameLine(); Checkbox("wrap+measure (DrawTextOpt)##tw", &s_textWrapped);
@@ -942,11 +1204,15 @@ static void BuildUI(Context* c, float time, float fps, float frameMs) {
             Text("50 full-quality textures, all visible as small fast sprites; position + pixels animate");
         } else {
             SameLine(); Checkbox("cache stress (bake once, move free)##cs", &s_cacheStress);
-            SameLine(); Checkbox("big alpha quads (fill-bound)##bq", &s_bigQuads);
+            SameLine(); Checkbox("rasterize cache (1 textured quad)##rc", &s_cacheRaster);
+            Checkbox("big alpha quads (fill-bound)##bq", &s_bigQuads);
         }
         Checkbox("vsync##vs", &s_vsync);
         SameLine(); Checkbox("extra windows##xw", &s_extraWindows);
+        Checkbox("on-demand (render only on input/animation)##od", &s_onDemand);
         Checkbox("profiler##pf", &s_profiler);
+        SameLine(); Checkbox("per-window GPU zones##pgz", &s_perWindowGpuZones);
+        Checkbox("pixel stats (pixels shaded per window)##px", &s_pixelStats);
         Separator();
 
         TextColored(COL32(140, 146, 158, 255), "Efficiency budget (max fps within a usage cap)");
@@ -1010,36 +1276,8 @@ static void BuildUI(Context* c, float time, float fps, float frameMs) {
     }
 
     {   P32PROF_SCOPE("Profiler window");
-        Stats stp = GetStats();
-        if (s_mode == 7) {
-            snprintf(s_extraInfo, sizeof(s_extraInfo),
-                     "res %dx%d | prims %u | draws %u | streamed %.1f MB/frame | image stress %d/%d @ %.0fx%.0f"
-                     " | target %.0f fps | vsync %s\nbound by: %s",
-                     g_width, g_height, stp.prims, stp.ranges,
-                     prim32_dx12::GetGpuStats().bytesStreamed / 1048576.0,
-                     s_imageLoadedCount, kImageStressCount,
-                     s_imageNaturalSize.x, s_imageNaturalSize.y,
-                     s_targetFps, s_vsync ? "on" : "off", BottleneckVerdict());
-        } else if (s_mode == 8) {
-            snprintf(s_extraInfo, sizeof(s_extraInfo),
-                     "res %dx%d | prims %u | draws %u | streamed %.1f MB/frame | vsync %s | text stress x %u glyphs"
-                     " | %s | font %s\nbound by: %s",
-                     g_width, g_height, stp.prims, stp.ranges,
-                     prim32_dx12::GetGpuStats().bytesStreamed / 1048576.0,
-                     s_vsync ? "on" : "off", StressCount(),
-                     s_textWrapped ? "wrap+measure (DrawTextOpt)" : "plain DrawText",
-                     s_textAltFont && IsValid(s_textFont) ? "loaded (own atlas page)" : "built-in (slot 0)",
-                     BottleneckVerdict());
-        } else {
-            snprintf(s_extraInfo, sizeof(s_extraInfo),
-                     "res %dx%d | prims %u | draws %u | streamed %.1f MB/frame | vsync %s | stress mode %d x %u"
-                     " | budget %s (cpu %.2f%%, gpu %.2f%%, period %.2f ms)\nbound by: %s",
-                     g_width, g_height, stp.prims, stp.ranges,
-                     prim32_dx12::GetGpuStats().bytesStreamed / 1048576.0,
-                     s_vsync ? "on" : "off", s_mode, StressCount(),
-                     s_budget ? "ON" : "off", s_budgetCpu, s_budgetGpu, s_periodMs,
-                     BottleneckVerdict());
-        }
+        ComposeBanner();
+        FinishBanner(backend);
         p32prof::ShowProfiler(c, &s_profiler, s_extraInfo);
     }
 
@@ -1139,7 +1377,26 @@ static void ParseArgs() {
         else if (!wcscmp(a, L"--extra-windows"))        s_extraWindows = true;
         else if (!wcscmp(a, L"--big-quads"))            s_bigQuads = true;
         else if (!wcscmp(a, L"--cache-stress"))         s_cacheStress = true;
+        else if (!wcscmp(a, L"--cache-raster"))         s_cacheRaster = true;
+        else if (!wcscmp(a, L"--on-demand"))            s_onDemand = true;
+        else if (!wcscmp(a, L"--idle-hz") && hasNext)   s_idleHz = nextI();
+        else if (!wcscmp(a, L"--double-buffer"))        g_frameCount = 2;
+        else if (!wcscmp(a, L"--latency") && hasNext)   s_latency = nextI();
+        else if (!wcscmp(a, L"--no-gpu-upload-heap"))   s_disableGpuUploadHeap = true;
+        else if (!wcscmp(a, L"--markers") && hasNext)   s_markers = nextI();
+        else if (!wcscmp(a, L"--coarse-gpu-zones"))     s_perWindowGpuZones = false;
+        else if (!wcscmp(a, L"--hitch-ms") && hasNext)  p32prof::SetHitchThreshold(nextF());
+        else if (!wcscmp(a, L"--hitch-log") && hasNext) {
+            char path[260] = {};
+            narrow(argv[++i], path, sizeof(path));
+            p32prof::SetHitchLog(path);
+        }
         else if (!wcscmp(a, L"--vsync"))                s_vsync = true;
+        else if (!wcscmp(a, L"--bare"))                 s_bare = true;
+        else if (!wcscmp(a, L"--opaque-windows"))       s_opaqueWindows = true;
+        else if (!wcscmp(a, L"--pixel-stats"))          s_pixelStats = true;
+        else if (!wcscmp(a, L"--list-clipper"))         s_listClipper = true;
+        else if (!wcscmp(a, L"--image-mips"))           s_imageMips = true;
         else if (!wcscmp(a, L"--no-profiler"))          s_profiler = false;
         else if (!wcscmp(a, L"--no-gpu-zones"))         s_gpuZones = false;
         else if (!wcscmp(a, L"--csv") && hasNext) {
@@ -1147,8 +1404,11 @@ static void ParseArgs() {
             p32prof::SetCsvPath(p); p32prof::SetCsvLog(true);
         }
     }
-    if (s_mode < 0) s_mode = 0; else if (s_mode > 8) s_mode = 8;
+    if (s_mode < 0) s_mode = 0; else if (s_mode > 14) s_mode = 14;
     if (s_countExp < 0) s_countExp = 0; else if (s_countExp > 100) s_countExp = 100;
+    if (s_latency < 1) s_latency = 1; else if (s_latency > (int)g_frameCount) s_latency = (int)g_frameCount;
+    if (s_idleHz < 1) s_idleHz = 1;
+    if (s_markers < -1) s_markers = -1; else if (s_markers > 1) s_markers = 1;
     if (s_targetFps < 0.0f) s_targetFps = 0.0f;
     if (s_targetFps > 1000.0f) s_targetFps = 1000.0f;
     if (g_width < 320) g_width = 320;
@@ -1159,6 +1419,12 @@ static void ParseArgs() {
     if (s_shotPath[0] && s_shotAfter < 0.0f)
         s_shotAfter = s_dumpAfter > 0.0f ? s_dumpAfter : 1.0f;
     LocalFree(argv);
+}
+
+static bool MouseButtonHeld() {
+    return ((GetAsyncKeyState(VK_LBUTTON) | GetAsyncKeyState(VK_RBUTTON) |
+             GetAsyncKeyState(VK_MBUTTON) | GetAsyncKeyState(VK_XBUTTON1) |
+             GetAsyncKeyState(VK_XBUTTON2)) & 0x8000) != 0;
 }
 
 // ----------------------------------------------------------------------- main
@@ -1187,14 +1453,21 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR, int) {
 
     FontDesc fd = { L"Segoe UI", 17.0f, true };
     Context* ctx = CreateContext(&fd);
+    if (s_opaqueWindows) ctx->style.colors[ZC_WindowBg] |= 0xFF000000u;
     p32prof::TrackMem("cpu: Prim32 context", sizeof(Context));
 
     prim32_dx12::InitDesc bd = {};
     bd.device = g_device; bd.queue = g_queue;
     bd.rtvFormat = DXGI_FORMAT_R8G8B8A8_UNORM;
-    bd.framesInFlight = kFrames;
-    bd.maxPrims = 2u * 1024u * 1024u;      // 64 MB per frame slot: room for 2M prims
-    if (!prim32_dx12::Init(ctx, bd)) { MessageBoxW(nullptr, L"Prim32 backend init failed", L"Prim32", MB_OK); return 1; }
+    bd.framesInFlight = g_frameCount;
+    bd.maxPrims = 2u * 1024u * 1024u;      // hard ceiling; demand sizes each slot
+    bd.disableGpuUploadHeap = s_disableGpuUploadHeap;
+    bd.imageMips = s_imageMips;
+    if (!prim32_dx12::Init(ctx, bd)) {
+        CloseHandle(g_frameLatencyWaitable);
+        MessageBoxW(nullptr, L"Prim32 backend init failed", L"Prim32", MB_OK); return 1;
+    }
+    prim32_dx12::SetDebugMarkers(s_markers);
 
     ShowWindow(g_hwnd, SW_SHOWDEFAULT);
     UpdateWindow(g_hwnd);
@@ -1204,27 +1477,56 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR, int) {
     QueryPerformanceCounter(&t0);
     tPrev = t0;
     double fpsAccT = 0; int fpsAccN = 0; float fps = 0, frameMs = 0;
+    int exitCode = 0;
+    bool firstFrame = true;
+    LONGLONG lastIdleEnd = 0;
+    FrameCap cap;
 
     for (;;) {
         MSG msg;
-        bool quit = false;
+        bool quit = false, dispatched = false;
         {
         P32PROF_SCOPE("PumpMessages");
         while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
             TranslateMessage(&msg);
             DispatchMessageW(&msg);
+            dispatched = true;
             if (msg.message == WM_QUIT) quit = true;
         }
         }
         if (quit) break;
-        if (g_occluded) { Sleep(16); continue; }
+        if (g_occluded && !s_onDemand) {
+            MsgWaitForMultipleObjectsEx(0, nullptr, INFINITE, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+            continue;
+        }
 
         LARGE_INTEGER tNow; QueryPerformanceCounter(&tNow);
-        float dt = (float)((tNow.QuadPart - tPrev.QuadPart) / (double)qpf.QuadPart);
-        float time = (float)((tNow.QuadPart - t0.QuadPart) / (double)qpf.QuadPart);
+        const double elapsed = (tNow.QuadPart - t0.QuadPart) / (double)qpf.QuadPart;
+        const double frameSec = (tNow.QuadPart - tPrev.QuadPart) / (double)qpf.QuadPart;
+        if (s_onDemand && !s_shotPending && (g_occluded ||
+            (!firstFrame && !dispatched && !s_animate && !MouseButtonHeld()))) {
+            // Minimized windows have no idle refresh, but scripted captures,
+            // dumps and exits must still happen without another window message.
+            double delay = g_occluded ? INFINITY : 1.0 / s_idleHz - frameSec;
+            if (!s_dumped && s_dumpAfter > 0) delay = fmin(delay, s_dumpAfter - elapsed);
+            if (!s_shotDone && s_shotPath[0] && s_shotAfter >= 0) delay = fmin(delay, s_shotAfter - elapsed);
+            if (s_exitAfter > 0) delay = fmin(delay, s_exitAfter - elapsed);
+            if (delay > 0) {
+                P32PROF_SCOPE("OnDemandIdle");
+                DWORD timeout = delay == INFINITY ? INFINITE : (DWORD)fmin(ceil(delay * 1000.0), INFINITE - 1.0);
+                MsgWaitForMultipleObjectsEx(0, nullptr, timeout, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+                LARGE_INTEGER end; QueryPerformanceCounter(&end);
+                s_lastWaitMs += (float)((end.QuadPart - tNow.QuadPart) * 1000.0 / qpf.QuadPart);
+                lastIdleEnd = end.QuadPart;
+                continue;
+            }
+        }
+        s_idleRecently = lastIdleEnd && tNow.QuadPart - lastIdleEnd < qpf.QuadPart;
+        firstFrame = false;
+        const float dt = (float)frameSec, time = (float)elapsed;
         tPrev = tNow;
         frameMs = frameMs * 0.95f + dt * 1000.0f * 0.05f;
-        {   // real CPU work this frame = wall - fence wait - governor sleep
+        {   // real CPU work = wall minus idle, swapchain, fence and governor waits
             float act = dt * 1000.0f - s_lastWaitMs - s_lastSleepMs;
             if (act < 0.01f) act = 0.01f;
             if (act < 100.0f) s_activeMs += (act - s_activeMs) * 0.1f;
@@ -1235,11 +1537,18 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR, int) {
             if (s_imageTestOnly) {
                 wchar_t title[192];
                 swprintf(title, sizeof(title) / sizeof(title[0]),
-                         L"Prim32 image stress | 50/50 full-quality sprites | %.0f FPS (uncapped)", fps);
+                         L"Prim32 image stress | %d/%d sprites | %.0f FPS", s_imageLoadedCount, kImageStressCount, fps);
                 SetWindowTextW(g_hwnd, title);
             }
         }
 
+        {
+            P32PROF_SCOPE("WaitSwapchain");
+            LARGE_INTEGER w0, w1; QueryPerformanceCounter(&w0);
+            WaitForSingleObject(g_frameLatencyWaitable, 1000);
+            QueryPerformanceCounter(&w1);
+            s_lastWaitMs = (float)((w1.QuadPart - w0.QuadPart) * 1000.0 / qpf.QuadPart);
+        }
         // pace: wait for this frame slot's previous use (long time here = GPU-bound)
         {
             P32PROF_SCOPE("WaitFrameFence");
@@ -1249,19 +1558,26 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR, int) {
                 WaitForSingleObject(g_fenceEvent, INFINITE);
             }
             QueryPerformanceCounter(&w1);
-            s_lastWaitMs = (float)((w1.QuadPart - w0.QuadPart) * 1000.0 / (double)qpf.QuadPart);
+            s_lastWaitMs += (float)((w1.QuadPart - w0.QuadPart) * 1000.0 / (double)qpf.QuadPart);
         }
 
         // Timestamp zones cost ~2 queries per zone plus a resolve every frame;
         // only pay for them while something consumes them. The budget governor
         // feeds off GetGpuBusyMs(), so it needs them even with the window closed.
-        prim32_dx12::SetGpuZonesEnabled(s_gpuZones && (s_profiler || s_budget));
+        prim32_dx12::SetGpuZonesEnabled(s_gpuZones && (s_profiler || s_budget || s_bare));
+        prim32_dx12::SetGpuPixelStats(s_pixelStats);
+        prim32_dx12::SetGpuZoneDetail(s_perWindowGpuZones);
 
         // backend frame slot (also publishes last GPU zone results)
         FrameMem mem;
         {
             P32PROF_SCOPE("Backend NewFrame");
             mem = prim32_dx12::NewFrame();
+        }
+        if (!mem.prims || !mem.clips || !mem.primCap || !mem.clipCap) {
+            MessageBoxW(g_hwnd, L"Prim32 frame buffer allocation failed", L"Prim32", MB_OK);
+            exitCode = 1;
+            break; // no command reset, primitive emission, or submission
         }
 
         UINT bb = g_swap->GetCurrentBackBufferIndex();
@@ -1287,6 +1603,10 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR, int) {
 
         // ---- Prim32 frame
         IO io = PollWin32Input(g_hwnd, { (float)g_width, (float)g_height }, dt);
+        if (s_bare) {   // benchmark scenes must not change with wherever the cursor happens to be
+            io.mousePos = { -10000.0f, -10000.0f };
+            io.mouseDown[0] = io.mouseDown[1] = io.mouseDown[2] = false;
+        }
         io.mouseWheel = g_mouseWheel;
         g_mouseWheel = 0;
         {
@@ -1304,7 +1624,7 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR, int) {
         }
         {
             P32PROF_SCOPE("Backend Render");
-            prim32_dx12::Render(dd, g_cl);
+            prim32_dx12::Render(dd, g_cl, &g_rtv[bb]);
         }
 
         // Capture goes through COPY_SOURCE on the way to PRESENT, so a shot
@@ -1345,7 +1665,7 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR, int) {
 
         g_queue->Signal(g_fence, ++g_fenceCounter);
         g_slotFence[g_frame] = g_fenceCounter;
-        g_frame = (g_frame + 1) % kFrames;
+        if (++g_frame == g_frameCount) g_frame = 0;
 
         if (shooting) {                 // the copy has to land before we map
             WaitIdle();
@@ -1357,15 +1677,18 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR, int) {
 
         if (s_budget) {
             P32PROF_SCOPE("BudgetSleep");
-            GovernorSleep();
+            UpdateBudgetPeriod();
+            PaceFrame(cap, tNow.QuadPart, qpf.QuadPart, false);
         } else if (s_targetFps > 0.0f) {
             P32PROF_SCOPE("TargetFpsSleep");
             s_periodMs = 1000.0f / s_targetFps;
-            TargetFpsSleep();
+            PaceFrame(cap, tNow.QuadPart, qpf.QuadPart, true);
         } else {
+            cap.lastDeadline = 0;
             s_lastSleepMs = 0; s_periodMs = 0; s_trimCpu = s_trimGpu = 1.0f;
         }
 
+        p32prof::SetGpuSampling(s_profiler || s_budget || s_bare);
         p32prof::SampleProcess();
         p32prof::FrameMark();
 
@@ -1377,10 +1700,11 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR, int) {
     WaitIdle();
     prim32_dx12::Shutdown();
     DestroyContext(ctx);
-    for (UINT i = 0; i < kFrames; i++) { SafeRelease(g_back[i]); SafeRelease(g_alloc[i]); }
+    for (UINT i = 0; i < g_frameCount; i++) { SafeRelease(g_back[i]); SafeRelease(g_alloc[i]); }
     SafeRelease(s_shotBuf);
+    CloseHandle(g_frameLatencyWaitable);
     SafeRelease(g_cl); SafeRelease(g_rtvHeap); SafeRelease(g_swap);
     SafeRelease(g_fence); SafeRelease(g_queue); SafeRelease(g_device);
     if (g_fenceEvent) CloseHandle(g_fenceEvent);
-    return 0;
+    return exitCode;
 }

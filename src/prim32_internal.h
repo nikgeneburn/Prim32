@@ -68,9 +68,16 @@ struct Prim32BackendHooks {
     // all queued regions at the start of the next Render). Used for
     // incremental glyph-atlas uploads.
     void     (*updateTexture)(uint32_t slot, int x, int y, int w, int h, const uint8_t* pixels, int pitch);
+    void     (*releaseCache)(uint32_t id);
+    // The frame needs room for morePrims beyond usedPrims. On success the
+    // backend supplies a buffer addressed by the same global prim indices (so
+    // only indices from usedPrims on are written through it) and keeps the old
+    // one alive until the frame is drawn.
+    bool     (*growFrame)(uint32_t usedPrims, uint32_t morePrims, Prim** prims, uint32_t* primCap);
 };
 void                    Prim32SetBackendHooks(const Prim32BackendHooks* hooks);
 const Prim32BackendHooks* Prim32GetBackendHooks();
+void                    Prim32ReleaseCacheStaging(CachedLayer* layer);
 
 // Registry internals shared with the core text path (prim32_resources.cpp).
 // Non-const: text can lazily rasterize new glyphs during draw AND measure.
